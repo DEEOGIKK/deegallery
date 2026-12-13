@@ -80,8 +80,8 @@
             <label>Bentuk</label>
             <div id="seg-orient" class="seg" role="group">
               <button data-v="" class="on">Semua</button>
-              <button data-v="landscape">Landscape 16:9</button>
-              <button data-v="portrait">Portrait 9:16</button>
+              <button data-v="landscape">Landscape</button>
+              <button data-v="portrait">Portrait</button>
               <button data-v="square">Persegi</button>
             </div>
           </div>
@@ -107,13 +107,25 @@
             </div>
           </div>
           <div class="fgrp" id="fg-tol">
-            <label>Toleransi bentuk &amp; rasio</label>
+            <label>Toleransi (batas persegi &amp; rasio)</label>
             <div class="frow">
               <select id="f-ratio-tol">
                 <option value="0.5">Eksak ±0,5%</option>
                 <option value="2" selected>Normal ±2%</option>
                 <option value="5">Longgar ±5%</option>
               </select>
+            </div>
+          </div>
+          <div class="fgrp" id="fg-fmt" hidden>
+            <label>Format</label>
+            <div id="seg-fmt" class="seg chips" role="group">
+              <button data-v="" class="on">Semua</button>
+              <button data-v="mp3">MP3</button>
+              <button data-v="flac">FLAC</button>
+              <button data-v="wav">WAV</button>
+              <button data-v="m4a">M4A</button>
+              <button data-v="ogg">OGG</button>
+              <button data-v="aac">AAC</button>
             </div>
           </div>
           <div class="fgrp" id="fg-dur" hidden>

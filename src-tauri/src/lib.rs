@@ -168,6 +168,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init()) // wajib sebelum persisted_scope
         .plugin(tauri_plugin_persisted_scope::init())
         .setup(|app| {
             let data = app.path().app_data_dir()?;

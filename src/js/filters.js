@@ -1,10 +1,8 @@
 // Logika filter murni (tanpa DOM). Filter efektif = panel (UI) + query (kolom cari) digabung.
 export const emptyPanel = () => ({
   kind: null, size_min: null, size_max: null, date_from: null, date_to: null, orient: null, dur_min: null, dur_max: null,
-  ratio_w: null, ratio_h: null, ratio_tol: 2, // rasio lebar:tinggi + toleransi (persen)
+  ratio_w: null, ratio_h: null, ratio_tol: 2, exts: [], // rasio lebar:tinggi + toleransi (persen)
 });
-// Bentuk -> rasio acuan (lebar/tinggi). Dipakai bersama toleransi (Eksak/Normal/Longgar).
-const ORIENT_RATIO = { landscape: 16 / 9, portrait: 9 / 16, square: 1 };
 export const F = {
   gallery: { panel: emptyPanel(), q: '' },
   audio: { panel: emptyPanel(), q: '' },
@@ -177,11 +175,14 @@ export function effective(tab) {
     }
     rmin = mx(rmin, r.ratio_min);
     rmax = mn(rmax, r.ratio_max);
-    // Landscape = 16:9, Portrait = 9:16, Persegi = 1:1, masing-masing ± toleransi
+    // Patokan 1:1 (r = lebar/tinggi). Toleransi = lebar zona "persegi" di sekitar 1.
+    //   Landscape: r > 1 + tol   |   Portrait: r < 1/(1 + tol)   |   Persegi: di antara keduanya
     const o = r.orient ?? p.orient;
-    if (o && ORIENT_RATIO[o]) {
-      rmin = mx(rmin, ORIENT_RATIO[o] * (1 - tol));
-      rmax = mn(rmax, ORIENT_RATIO[o] * (1 + tol));
+    if (o === 'landscape') rmin = mx(rmin, 1 + tol);
+    else if (o === 'portrait') rmax = mn(rmax, 1 / (1 + tol));
+    else if (o === 'square') {
+      rmin = mx(rmin, 1 / (1 + tol));
+      rmax = mn(rmax, 1 + tol);
     }
   }
 
@@ -189,6 +190,14 @@ export function effective(tab) {
   const qdur = r.dur_min != null || r.dur_max != null;
   const kind = audio ? null : r.kind ?? p.kind ?? (qdur ? 'video' : null);
   const useDur = audio || kind === 'video';
+
+  // Format audio: chip di panel (boleh lebih dari satu) digabung dengan ext: di kolom cari (irisan)
+  const pe = audio && Array.isArray(p.exts) ? p.exts : [];
+  let exts = r.exts;
+  if (pe.length) {
+    exts = r.exts.length ? r.exts.filter((x) => pe.includes(x)) : pe.slice();
+    if (!exts.length) exts = ['__none__']; // irisan kosong -> tidak ada hasil
+  }
 
   return {
     kind,
@@ -201,7 +210,7 @@ export function effective(tab) {
     ratio_max: rd(rmax),
     dur_min: useDur ? mx(p.dur_min, r.dur_min) : null,
     dur_max: useDur ? mn(p.dur_max, r.dur_max) : null,
-    exts: r.exts,
+    exts,
     text: r.text,
   };
 }
@@ -220,7 +229,7 @@ export function panelCount(tab) {
     (p.size_min != null || p.size_max != null ? 1 : 0) +
     (p.date_from || p.date_to ? 1 : 0) +
     (tab === 'audio'
-      ? (p.dur_min != null || p.dur_max != null ? 1 : 0)
+      ? (p.dur_min != null || p.dur_max != null ? 1 : 0) + (p.exts && p.exts.length ? 1 : 0)
       : (p.orient ? 1 : 0) + (p.ratio_w > 0 && p.ratio_h > 0 ? 1 : 0) +
         (p.kind === 'video' && (p.dur_min != null || p.dur_max != null) ? 1 : 0))
   );

@@ -48,6 +48,10 @@ function markSegs() {
     for (const b of document.querySelectorAll(sel + ' button')) b.classList.toggle('on', (b.dataset.v || null) === (val ?? null));
   }
   $('#fg-dur').hidden = !(tab === 'audio' || p.kind === 'video'); // durasi: audio, atau galeri saat "Video" dipilih
+  const fx = p.exts || [];
+  for (const b of document.querySelectorAll('#seg-fmt button')) {
+    b.classList.toggle('on', b.dataset.v ? fx.includes(b.dataset.v) : !fx.length);
+  }
   const cur = p.ratio_w > 0 && p.ratio_h > 0 ? `${p.ratio_w}:${p.ratio_h}` : '';
   for (const b of document.querySelectorAll('#seg-ratio button')) b.classList.toggle('on', b.dataset.v === cur);
 }
@@ -76,6 +80,7 @@ export function syncFilterUi(t) {
   $('#fg-orient').hidden = audio;
   $('#fg-ratio').hidden = audio;
   $('#fg-tol').hidden = audio;
+  $('#fg-fmt').hidden = !audio;
   $('#help-gallery').hidden = audio;
   $('#help-audio').hidden = !audio;
 
@@ -162,6 +167,18 @@ export function initFilterUI(cb) {
       fire();
     });
   }
+
+  // chip format audio: boleh pilih lebih dari satu; "Semua" = tanpa filter format
+  $('#seg-fmt').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    const p = F[tab].panel;
+    const v = b.dataset.v;
+    const cur = p.exts || [];
+    p.exts = !v ? [] : cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v];
+    markSegs();
+    fire();
+  });
 
   // chip rasio preset -> mengisi kolom W:H (bisa disesuaikan lagi secara manual)
   $('#seg-ratio').addEventListener('click', (e) => {
