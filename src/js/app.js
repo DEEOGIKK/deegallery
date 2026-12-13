@@ -1,5 +1,7 @@
 import { VirtualGrid } from './virtual-grid.js';
 import { TimelineScrubber, fmtMonth } from './timeline-scrubber.js';
+import { effective, dumpFilters, restoreFilters } from './filters.js';
+import { initFilterUI, syncFilterUi, updateFilterMeta } from './filter-ui.js';
 
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -7,7 +9,7 @@ const { open: openDialog } = window.__TAURI__.dialog;
 const win = window.__TAURI__.window.getCurrentWindow();
 
 const $ = (s) => document.querySelector(s);
-const S = { tab: 'gallery', folderId: null, folders: [], tl: { gallery: null, audio: null } };
+const S = { tab: 'gallery', folderId: null, folders: [], tl: { gallery: null, audio: null }, seq: {} };
 
 // ---------- helpers ----------
 const base = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
@@ -18,6 +20,11 @@ const fmtDay = (d) => { const [y, m, dd] = d.split('-'); return `${dd} ${MONTHS[
 const fmtDur = (s) => (s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : '');
 const openExt = (it) => invoke('open_external', { path: it.file_path }).catch((e) => setStatus('Gagal buka: ' + e));
 const setStatus = (t) => ($('#status').textContent = t);
+
+// ---------- ikon placeholder (SVG inline, warna mengikuti CSS) ----------
+const SV = (inner) => `<svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
+const ICON_VIDEO = SV('<rect x="6" y="9" width="36" height="30" rx="8"/><path d="M20 18.5v11l9-5.5z"/>');
+const ICON_PHOTO = SV('<rect x="6" y="9" width="36" height="30" rx="8"/><circle cx="17" cy="19.5" r="3.2"/><path d="M9 35l10-10 7 7 5-5 8 8"/>');
 
 // ---------- cell renderers ----------
 function renderGalleryCell(el, item) {
@@ -33,11 +40,12 @@ function renderGalleryCell(el, item) {
     const img = new Image();
     img.decoding = 'async';
     img.draggable = false;
+    img.onload = () => img.classList.add('in');
     img.src = convertFileSrc(item.thumb_path);
     el.appendChild(img);
   } else {
     el.classList.add('nothumb');
-    el.textContent = item.media_type === 'video' ? '🎬' : '🖼️';
+    el.innerHTML = item.media_type === 'video' ? ICON_VIDEO : ICON_PHOTO;
   }
   if (item.media_type === 'video') {
     const b = document.createElement('span');
@@ -76,7 +84,7 @@ const scrubber = new TimelineScrubber($('#scrubber'), (idx) => grids[S.tab].scro
 function makeGrid(tab, extra) {
   return new VirtualGrid({
     viewport: $(`#${tab}-view`),
-    fetchPage: (offset, limit) => invoke('get_items', { tab, folderId: S.folderId, offset, limit }),
+    fetchPage: (offset, limit) => invoke('get_items', { tab, folderId: S.folderId, offset, limit, filter: effective(tab) }),
     onScroll: (i) => S.tab === tab && scrubber.setPosition(i),
     onIdle: (i) => S.tab === tab && saveState(i),
     onDblClick: openExt, // foto, video, dan audio dibuka di aplikasi eksternal
@@ -101,17 +109,21 @@ function saveState(idx) {
       selected_folder_id: S.folderId == null ? 'all' : String(S.folderId),
       last_scroll_index: String(i),
       last_year_month: it ? it.year_month : '',
+      ...dumpFilters(),
     },
   });
 }
 
 async function loadTimeline(tab) {
-  const t = await invoke('get_timeline', { tab, folderId: S.folderId });
+  const seq = (S.seq[tab] = (S.seq[tab] || 0) + 1);
+  const t = await invoke('get_timeline', { tab, folderId: S.folderId, filter: effective(tab) });
+  if (seq !== S.seq[tab]) return; // hasil basi (filter berubah lagi)
   S.tl[tab] = t;
   grids[tab].reset(t.total, t.days);
   if (S.tab === tab) {
     scrubber.setData(t.buckets, t.total);
     scrubber.setPosition(grids[tab].firstIndex());
+    updateFilterMeta(tab, t.total);
   }
 }
 
@@ -126,6 +138,8 @@ function scheduleRefresh() {
 
 // ---------- tabs ----------
 function applyTabUi() {
+  $('#tabs').dataset.tab = S.tab;
+  syncFilterUi(S.tab);
   $('#tab-gallery').classList.toggle('active', S.tab === 'gallery');
   $('#tab-audio').classList.toggle('active', S.tab === 'audio');
   $('#gallery-view').hidden = S.tab !== 'gallery';
@@ -291,7 +305,7 @@ listen('media://thumb-progress', (e) => {
   if (!pending || !total) { box.hidden = true; return; }
   const done = total - pending;
   box.hidden = false;
-  $('#tp-fill').style.width = (done / total) * 100 + '%';
+  $('#tp-fill').style.transform = `scaleX(${done / total})`;
   $('#tp-text').textContent = `Thumbnail ${done}/${total}`;
 });
 listen('media://batch-added', (e) => {
@@ -313,12 +327,22 @@ listen('media://thumb-ready', (e) => {
   for (const g of Object.values(grids)) g.patchItem(id, patch);
 });
 
+// ---------- filter & pencarian ----------
+initFilterUI(async (tab) => {
+  if (tab !== S.tab) return;
+  await loadTimeline(tab);
+  grids[tab].scrollToIndex(0);
+  saveState(0);
+});
+listen('media://dims-done', () => { if (effective(S.tab).orient) scheduleRefresh(); });
+
 // ---------- boot: instant session restore ----------
 (async function boot() {
   const s = await invoke('init_session');
   S.folders = s.folders;
   S.folderId = s.folder_id;
   S.tab = s.tab;
+  restoreFilters(s.state);
   renderSidebar();
   applyTabUi();
   setSidebar(s.state.sidebar_collapsed === '1', false);
@@ -332,5 +356,6 @@ listen('media://thumb-ready', (e) => {
   const idx = parseInt(s.state.last_scroll_index || '0', 10) || 0;
   g.scrollToIndex(idx);
   scrubber.setPosition(idx);
+  updateFilterMeta(S.tab, s.timeline.total);
   if (s.state.last_year_month) setStatus('Terakhir: ' + fmtMonth(s.state.last_year_month));
 })();

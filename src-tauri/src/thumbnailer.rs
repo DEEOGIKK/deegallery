@@ -50,37 +50,167 @@ pub fn wake(app: &AppHandle) {
 
 fn worker(app: AppHandle, rx: Receiver<()>) {
     while rx.recv().is_ok() {
-        while rx.try_recv().is_ok() {}
         loop {
-            let (pending, counts) = {
-                let store = app.state::<Store>();
-                (store.pending_thumbs(16).unwrap_or_default(), store.thumb_counts().unwrap_or((0, 0)))
-            };
-            let _ = app.emit("media://thumb-progress", ThumbProgress { pending: counts.0, total: counts.1 });
-            if pending.is_empty() {
-                break;
-            }
-            let n = thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 6);
-            let chunk = (pending.len() + n - 1) / n;
-            let progress = AtomicBool::new(false);
-            thread::scope(|s| {
-                for part in pending.chunks(chunk) {
-                    let app = &app;
-                    let progress = &progress;
-                    s.spawn(move || {
-                        for job in part {
-                            if process(app, job) {
-                                progress.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    });
-                }
-            });
-            if !progress.load(Ordering::Relaxed) {
+            while rx.try_recv().is_ok() {}
+            thumbs_pass(&app);
+            // true = ada wake baru (mis. user scroll) -> kerjakan thumbnail dulu, lalu lanjut ukur dimensi
+            if !dims_pass(&app, &rx) {
                 break;
             }
         }
     }
+}
+
+fn threads() -> usize {
+    thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 6)
+}
+
+fn thumbs_pass(app: &AppHandle) {
+    loop {
+        let (pending, counts) = {
+            let store = app.state::<Store>();
+            (store.pending_thumbs(16).unwrap_or_default(), store.thumb_counts().unwrap_or((0, 0)))
+        };
+        let _ = app.emit("media://thumb-progress", ThumbProgress { pending: counts.0, total: counts.1 });
+        if pending.is_empty() {
+            break;
+        }
+        let n = threads();
+        let chunk = (pending.len() + n - 1) / n;
+        let progress = AtomicBool::new(false);
+        thread::scope(|s| {
+            for part in pending.chunks(chunk) {
+                let progress = &progress;
+                s.spawn(move || {
+                    for job in part {
+                        if process(app, job) {
+                            progress.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        if !progress.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+}
+
+/// Ukur lebar/tinggi (sadar rotasi EXIF/video) di latar belakang untuk filter landscape/portrait.
+fn dims_pass(app: &AppHandle, rx: &Receiver<()>) -> bool {
+    let mut did = false;
+    loop {
+        if rx.try_recv().is_ok() {
+            return true;
+        }
+        let jobs = {
+            let store = app.state::<Store>();
+            store.pending_dims(48).unwrap_or_default()
+        };
+        if jobs.is_empty() {
+            break;
+        }
+        did = true;
+        let n = threads();
+        let chunk = (jobs.len() + n - 1) / n;
+        let progress = AtomicBool::new(false);
+        thread::scope(|s| {
+            for part in jobs.chunks(chunk) {
+                let progress = &progress;
+                s.spawn(move || {
+                    for (id, path, kind) in part {
+                        let (w, h) = probe_dims(path, kind).unwrap_or((-1, -1));
+                        if app.state::<Store>().set_dims(*id, w, h).is_ok() {
+                            progress.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        if !progress.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    if did {
+        let _ = app.emit("media://dims-done", ());
+    }
+    false
+}
+
+fn exif_orientation(path: &str) -> Option<u32> {
+    let f = fs::File::open(path).ok()?;
+    let mut rd = std::io::BufReader::new(f);
+    let ex = exif::Reader::new().read_from_container(&mut rd).ok()?;
+    ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?.value.get_uint(0)
+}
+
+fn probe_dims(path: &str, kind: &str) -> Option<(i64, i64)> {
+    if kind == "photo" {
+        if let Ok((w, h)) = image::image_dimensions(path) {
+            let swap = exif_orientation(path).map(|o| (5..=8).contains(&o)).unwrap_or(false);
+            let (w, h) = (w as i64, h as i64);
+            return Some(if swap { (h, w) } else { (w, h) });
+        }
+        if let Some(d) = ffprobe_dims(path) {
+            return Some(d);
+        }
+        return shell_dims(path);
+    }
+    ffprobe_dims(path)
+}
+
+fn ffprobe_dims(path: &str) -> Option<(i64, i64)> {
+    let mut c = Command::new("ffprobe");
+    c.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+        "-of",
+        "default=noprint_wrappers=1",
+        path,
+    ])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let out = c.output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let (mut w, mut h, mut rot) = (0i64, 0i64, 0i64);
+    for line in s.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("width=") {
+            w = v.parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("height=") {
+            h = v.parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("TAG:rotate=").or_else(|| line.strip_prefix("rotation=")) {
+            rot = v.parse::<f64>().map(|r| r as i64).unwrap_or(0);
+        }
+    }
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(if rot.abs() % 180 == 90 { (h, w) } else { (w, h) })
+}
+
+/// Fallback HEIC dll: rasio thumbnail Shell sudah cukup untuk menentukan orientasi.
+fn shell_dims(path: &str) -> Option<(i64, i64)> {
+    #[cfg(windows)]
+    {
+        if let Some(img) = shell::thumb(path, 256) {
+            return Some((img.width() as i64, img.height() as i64));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    None
 }
 
 fn process(app: &AppHandle, job: &(i64, String, String)) -> bool {

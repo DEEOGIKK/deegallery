@@ -9,9 +9,15 @@
   </head>
   <body>
     <header>
-      <button id="btn-sidebar" class="win" title="Tampilkan/sembunyikan sidebar (Ctrl+B)">&#9776;</button>
-      <button id="tab-gallery" class="tab active">Galeri</button>
-      <button id="tab-audio" class="tab">Audio</button>
+      <button id="btn-sidebar" class="win" title="Tampilkan/sembunyikan sidebar (Ctrl+B)" aria-label="Sidebar">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg>
+      </button>
+      <span class="brand"><i></i>deeGallery</span>
+      <div id="tabs" data-tab="gallery">
+        <i class="pill"></i>
+        <button id="tab-gallery" class="tab active">Galeri</button>
+        <button id="tab-audio" class="tab">Audio</button>
+      </div>
       <div id="hdr-right">
         <span id="thumb-prog" hidden>
           <span class="tp-bar"><i id="tp-fill"></i></span>
@@ -19,21 +25,94 @@
         </span>
         <span id="status"></span>
       </div>
-      <button id="win-min" class="win" title="Minimize">&#8211;</button>
-      <button id="win-close" class="win" title="Tutup">&#10005;</button>
+      <button id="win-min" class="win" title="Minimize" aria-label="Minimize">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 8h9"/></svg>
+      </button>
+      <button id="win-close" class="win" title="Tutup" aria-label="Tutup">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
     </header>
 
     <div id="body">
       <aside id="sidebar">
         <button id="btn-add-folder">+ Folder</button>
         <div id="folder-list"></div>
-        <button id="btn-rescan">Rescan</button>
+        <button id="btn-rescan" class="ghost">Rescan</button>
       </aside>
-      <main>
-        <div id="gallery-view" class="view"></div>
-        <div id="audio-view" class="view" hidden></div>
-        <aside id="scrubber"></aside>
-      </main>
+      <section id="center">
+        <div id="toolbar">
+          <label id="search">
+            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+            <input id="q" type="text" autocomplete="off" spellcheck="false" />
+            <button id="q-clear" class="win" title="Hapus pencarian" aria-label="Hapus" hidden>
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            </button>
+          </label>
+          <div id="seg-kind" class="seg" role="group">
+            <button data-v="" class="on">Semua</button>
+            <button data-v="photo">Gambar</button>
+            <button data-v="video">Video</button>
+          </div>
+          <button id="btn-filter">Filter<span id="f-badge" hidden></span></button>
+          <button id="btn-reset" class="ghost" hidden>Reset</button>
+          <span id="result-count"></span>
+
+        </div>
+        <div id="fpanel" hidden>
+          <div class="fgrp">
+            <label>Ukuran file</label>
+            <div class="frow">
+              <input id="f-size-min" type="number" min="0" step="any" placeholder="Min" />
+              <span>–</span>
+              <input id="f-size-max" type="number" min="0" step="any" placeholder="Maks" />
+              <select id="f-size-unit"><option value="1024">KB</option><option value="1048576" selected>MB</option><option value="1073741824">GB</option></select>
+            </div>
+          </div>
+          <div class="fgrp">
+            <label>Tanggal</label>
+            <div class="frow">
+              <input id="f-date-from" type="date" />
+              <span>–</span>
+              <input id="f-date-to" type="date" />
+            </div>
+          </div>
+          <div class="fgrp" id="fg-orient">
+            <label>Bentuk</label>
+            <div id="seg-orient" class="seg" role="group">
+              <button data-v="" class="on">Semua</button>
+              <button data-v="landscape">Landscape</button>
+              <button data-v="portrait">Portrait</button>
+            </div>
+          </div>
+          <div class="fgrp" id="fg-dur" hidden>
+            <label>Durasi</label>
+            <div class="frow">
+              <input id="f-dur-min" type="number" min="0" step="any" placeholder="Min" />
+              <span>–</span>
+              <input id="f-dur-max" type="number" min="0" step="any" placeholder="Maks" />
+              <select id="f-dur-unit"><option value="1">Detik</option><option value="60" selected>Menit</option></select>
+            </div>
+          </div>
+          <p id="help-gallery" class="fhelp">
+            Kolom cari: teks = nama file; <code>"liburan bali"</code> frasa; <code>type:foto</code> / <code>type:video</code>;
+            <code>ext:jpg,png</code> atau <code>.mp4</code>; <code>size:&gt;5mb</code> <code>size:&lt;500kb</code> <code>size:1mb-10mb</code>;
+            <code>date:2025</code> <code>date:2025-08</code> <code>date:2025-01..2025-06</code> <code>date:&gt;2025-03</code>;
+            <code>orient:portrait</code> / <code>landscape</code>. Semua bisa digabung.
+          </p>
+          <p id="help-audio" class="fhelp" hidden>
+            Kolom cari: teks = nama file; <code>"nama lagu"</code> frasa; <code>ext:mp3,flac</code> atau <code>.wav</code>;
+            <code>size:&lt;10mb</code> <code>size:5mb-20mb</code>; <code>dur:&gt;3m</code> <code>dur:30s-5m</code>;
+            <code>date:2025</code> <code>date:2025-01..2025-06</code>. Semua bisa digabung.
+          </p>
+          <div class="btns"><button id="f-close">Selesai</button></div>
+        </div>
+        <main>
+          <div id="gallery-view" class="view"></div>
+          <div id="audio-view" class="view" hidden></div>
+          <div id="empty" hidden></div>
+          <aside id="scrubber"></aside>
+        </main>
+      </section>
     </div>
 
     <footer>

@@ -1,5 +1,5 @@
 use rusqlite::{params, params_from_iter, types::Value, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS media_items (
     date_group TEXT NOT NULL,
     thumb_path TEXT,
     duration_sec INTEGER DEFAULT 0,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(folder_id) REFERENCES watched_folders(id) ON DELETE CASCADE
 );
 
@@ -111,16 +113,83 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn filter(tab: &str, folder: Option<i64>) -> (String, Vec<Value>) {
-    let mut sql = if tab == "audio" {
-        "m.media_type = 'audio'".to_string()
+#[derive(Deserialize, Serialize, Default, Clone)]
+#[serde(default)]
+pub struct Filter {
+    pub kind: Option<String>,      // "photo" | "video" (tab galeri)
+    pub size_min: Option<i64>,     // byte
+    pub size_max: Option<i64>,
+    pub date_from: Option<String>, // YYYY-MM-DD (inklusif)
+    pub date_to: Option<String>,
+    pub orient: Option<String>,    // "landscape" | "portrait"
+    pub dur_min: Option<i64>,      // detik
+    pub dur_max: Option<i64>,
+    pub exts: Vec<String>,
+    pub text: Vec<String>,         // potongan nama file (semua harus cocok)
+}
+
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+fn filter(tab: &str, folder: Option<i64>, f: &Filter) -> (String, Vec<Value>) {
+    let audio = tab == "audio";
+    let base: &str = if audio {
+        "m.media_type = 'audio'"
     } else {
-        "m.media_type IN ('photo','video')".to_string()
+        match f.kind.as_deref() {
+            Some("photo") => "m.media_type = 'photo'",
+            Some("video") => "m.media_type = 'video'",
+            _ => "m.media_type IN ('photo','video')",
+        }
     };
-    let mut p = Vec::new();
-    if let Some(f) = folder {
+    let mut sql = base.to_string();
+    let mut p: Vec<Value> = Vec::new();
+    if let Some(x) = folder {
         sql.push_str(" AND m.folder_id = ?");
-        p.push(Value::Integer(f));
+        p.push(Value::Integer(x));
+    }
+    if let Some(v) = f.size_min {
+        sql.push_str(" AND m.file_size >= ?");
+        p.push(Value::Integer(v));
+    }
+    if let Some(v) = f.size_max {
+        sql.push_str(" AND m.file_size <= ?");
+        p.push(Value::Integer(v));
+    }
+    if let Some(v) = &f.date_from {
+        sql.push_str(" AND m.date_group >= ?");
+        p.push(Value::Text(v.clone()));
+    }
+    if let Some(v) = &f.date_to {
+        sql.push_str(" AND m.date_group <= ?");
+        p.push(Value::Text(v.clone()));
+    }
+    if !audio {
+        match f.orient.as_deref() {
+            Some("landscape") => sql.push_str(" AND m.width > m.height AND m.height > 0"),
+            Some("portrait") => sql.push_str(" AND m.height > m.width AND m.width > 0"),
+            _ => {}
+        }
+    }
+    if let Some(v) = f.dur_min {
+        sql.push_str(" AND m.duration_sec >= ?");
+        p.push(Value::Integer(v));
+    }
+    if let Some(v) = f.dur_max {
+        sql.push_str(" AND m.duration_sec <= ?");
+        p.push(Value::Integer(v));
+    }
+    if !f.exts.is_empty() {
+        let ph = vec!["?"; f.exts.len()].join(",");
+        sql.push_str(&format!(" AND m.extension IN ({ph})"));
+        for e in &f.exts {
+            p.push(Value::Text(e.trim_start_matches('.').to_lowercase()));
+        }
+    }
+    for t in &f.text {
+        sql.push_str(" AND m.file_name LIKE ? ESCAPE '\\'");
+        p.push(Value::Text(format!("%{}%", like_escape(t))));
     }
     (sql, p)
 }
@@ -129,6 +198,20 @@ impl Store {
     pub fn open(db_path: &Path, thumb_dir: PathBuf) -> rusqlite::Result<Store> {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(SCHEMA)?;
+        // Migrasi: kolom dimensi (untuk filter landscape/portrait). 0 = belum diukur, -1 = gagal.
+        let has_dims = {
+            let mut st = conn.prepare("SELECT 1 FROM pragma_table_info('media_items') WHERE name = 'width'")?;
+            st.exists([])?
+        };
+        if !has_dims {
+            conn.execute_batch(
+                "ALTER TABLE media_items ADD COLUMN width INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE media_items ADD COLUMN height INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_media_nodims ON media_items(media_type, taken_at DESC) WHERE width = 0;",
+        )?;
         // Sekali saja: coba ulang thumbnail yang sebelumnya gagal (mis. HEIC) karena jalur Shell baru ditambahkan.
         let retried = conn
             .query_row("SELECT 1 FROM app_state WHERE key = 'thumb_retry_v1'", [], |_| Ok(()))
@@ -311,9 +394,32 @@ impl Store {
         Ok(())
     }
 
+    // ---------- dimensi (orientasi) ----------
+    /// Foto dulu (murah), baru video (butuh ffprobe).
+    pub fn pending_dims(&self, limit: i64) -> rusqlite::Result<Vec<(i64, String, String)>> {
+        let c = self.c();
+        for kind in ["photo", "video"] {
+            let mut st = c.prepare_cached(
+                "SELECT id, file_path, media_type FROM media_items
+                 WHERE width = 0 AND media_type = ?1 ORDER BY taken_at DESC LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![kind, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let out: Vec<(i64, String, String)> = rows.collect::<rusqlite::Result<_>>()?;
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn set_dims(&self, id: i64, w: i64, h: i64) -> rusqlite::Result<()> {
+        self.c().execute("UPDATE media_items SET width = ?1, height = ?2 WHERE id = ?3", params![w, h, id])?;
+        Ok(())
+    }
+
     // ---------- query timeline / items ----------
-    pub fn buckets(&self, tab: &str, folder: Option<i64>) -> rusqlite::Result<Vec<Bucket>> {
-        let (w, p) = filter(tab, folder);
+    pub fn buckets(&self, tab: &str, folder: Option<i64>, f: &Filter) -> rusqlite::Result<Vec<Bucket>> {
+        let (w, p) = filter(tab, folder, f);
         let sql = format!(
             "SELECT m.year_month, COUNT(*) FROM media_items m WHERE {w}
              GROUP BY m.year_month ORDER BY m.year_month DESC"
@@ -332,8 +438,8 @@ impl Store {
     }
 
     /// Jumlah item per hari (urutan sama dengan items(): terbaru dulu) untuk header grup harian.
-    pub fn days(&self, tab: &str, folder: Option<i64>) -> rusqlite::Result<Vec<Day>> {
-        let (w, p) = filter(tab, folder);
+    pub fn days(&self, tab: &str, folder: Option<i64>, f: &Filter) -> rusqlite::Result<Vec<Day>> {
+        let (w, p) = filter(tab, folder, f);
         let sql = format!(
             "SELECT m.date_group, COUNT(*) FROM media_items m WHERE {w}
              GROUP BY m.date_group ORDER BY m.date_group DESC"
@@ -344,8 +450,8 @@ impl Store {
         rows.collect()
     }
 
-    pub fn items(&self, tab: &str, folder: Option<i64>, offset: i64, limit: i64) -> rusqlite::Result<Vec<Item>> {
-        let (w, mut p) = filter(tab, folder);
+    pub fn items(&self, tab: &str, folder: Option<i64>, f: &Filter, offset: i64, limit: i64) -> rusqlite::Result<Vec<Item>> {
+        let (w, mut p) = filter(tab, folder, f);
         p.push(Value::Integer(limit));
         p.push(Value::Integer(offset));
         let sql = format!(

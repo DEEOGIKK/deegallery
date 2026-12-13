@@ -47,7 +47,7 @@ export class TimelineScrubber {
     this.pos = index;
     const h = this.track.clientHeight;
     const y = this.total ? (index / this.total) * h : 0;
-    this.handle.style.top = this.track.offsetTop + y + 'px';
+    this.handle.style.transform = `translateY(${this.track.offsetTop + y}px)`;
   }
 
   _draw() {
@@ -92,7 +92,7 @@ export class TimelineScrubber {
     const b = this._bucketAt(y);
     this.tip.hidden = false;
     this.tip.textContent = fmtMonth(b.year_month);
-    this.tip.style.top = this.track.offsetTop + y + 'px';
+    this.tip.style.transform = `translateY(${this.track.offsetTop + y}px)`;
     if (jump) {
       this.setPosition(b.offset);
       this.onJump(b.offset);

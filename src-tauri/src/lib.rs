@@ -2,7 +2,7 @@ mod db;
 mod scanner;
 mod thumbnailer;
 
-use db::{Bucket, Day, Folder, Item, Store};
+use db::{Bucket, Day, Filter, Folder, Item, Store};
 use serde::Serialize;
 use std::{collections::HashMap, path::Path};
 use tauri::{AppHandle, Manager, State};
@@ -41,10 +41,10 @@ struct Session {
     page_size: i64,
 }
 
-fn build_timeline(store: &Store, tab: &str, folder: Option<i64>) -> Result<Timeline, String> {
-    let buckets = store.buckets(tab, folder).map_err(err)?;
+fn build_timeline(store: &Store, tab: &str, folder: Option<i64>, f: &Filter) -> Result<Timeline, String> {
+    let buckets = store.buckets(tab, folder, f).map_err(err)?;
     let total = buckets.iter().map(|b| b.count).sum();
-    let days = if tab == "audio" { Vec::new() } else { store.days(tab, folder).map_err(err)? };
+    let days = if tab == "audio" { Vec::new() } else { store.days(tab, folder, f).map_err(err)? };
     Ok(Timeline { total, buckets, days })
 }
 
@@ -64,10 +64,14 @@ async fn init_session(app: AppHandle, store: State<'_, Store>) -> Result<Session
         _ => "gallery".to_string(),
     };
     let folder_id = parse_folder(state.get("selected_folder_id"));
-    let timeline = build_timeline(&store, &tab, folder_id)?;
+    let filter: Filter = state
+        .get(&format!("filter_{tab}"))
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let timeline = build_timeline(&store, &tab, folder_id, &filter)?;
     let idx: i64 = state.get("last_scroll_index").and_then(|v| v.parse().ok()).unwrap_or(0);
     let items_offset = (idx.max(0) / PAGE) * PAGE;
-    let items = store.items(&tab, folder_id, items_offset, PAGE).map_err(err)?;
+    let items = store.items(&tab, folder_id, &filter, items_offset, PAGE).map_err(err)?;
 
     Ok(Session { state, folders, tab, folder_id, timeline, items, items_offset, page_size: PAGE })
 }
@@ -108,8 +112,13 @@ async fn rescan(app: AppHandle, store: State<'_, Store>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_timeline(store: State<'_, Store>, tab: String, folder_id: Option<i64>) -> Result<Timeline, String> {
-    build_timeline(&store, &tab, folder_id)
+async fn get_timeline(
+    store: State<'_, Store>,
+    tab: String,
+    folder_id: Option<i64>,
+    filter: Option<Filter>,
+) -> Result<Timeline, String> {
+    build_timeline(&store, &tab, folder_id, &filter.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -119,8 +128,11 @@ async fn get_items(
     folder_id: Option<i64>,
     offset: i64,
     limit: i64,
+    filter: Option<Filter>,
 ) -> Result<Vec<Item>, String> {
-    store.items(&tab, folder_id, offset.max(0), limit.clamp(1, 1000)).map_err(err)
+    store
+        .items(&tab, folder_id, &filter.unwrap_or_default(), offset.max(0), limit.clamp(1, 1000))
+        .map_err(err)
 }
 
 #[tauri::command]
