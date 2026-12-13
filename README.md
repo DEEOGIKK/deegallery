@@ -1,20 +1,15 @@
-# deeGallery
+# deeGallery - revisi filter (rasio, dropdown, date picker)
 
-Galeri media lokal: Tauri v2 (Rust) + Vanilla JS + SQLite. Desain lengkap: `arsitektur_local_media_gallery_tauri_rust_vanilla_js.md`.
+Struktur folder = struktur proyek Tauri. Timpa file yang sama di proyek Anda
+(icons/, build.rs, dll. tidak disertakan karena tidak ada di unggahan).
 
-## Menjalankan
-Prasyarat: Rust toolchain, Node.js, dependensi sistem Tauri v2 (https://v2.tauri.app/start/prerequisites/).
+Berubah: src/index.html, src/style.css, src/js/{app,filters,filter-ui}.js,
+src/js/ui-controls.js (BARU), src-tauri/src/db.rs
+Tidak berubah (disertakan agar lengkap): sisanya.
 
-```
-npm install
-npm run dev      # mode development
-npm run build    # installer release
-```
-
-**Opsional:** `ffmpeg` + `ffprobe` di PATH, untuk thumbnail video/HEIC dan durasi video/audio. Tanpa keduanya aplikasi tetap jalan (placeholder, tanpa durasi).
-
-## Catatan
-- Header grup harian dibuat di `virtual-grid.js` (row model dengan prefix-sum; data hari dari `Store::days`).
-- Thumbnail: `image` -> Windows Shell thumbnail API (HEIC dll; butuh HEIF/HEVC Extensions terpasang) -> ffmpeg. Gagal semua = placeholder.
-- Durasi audio/video diambil `ffprobe` di worker thumbnail, dikirim lewat event `media://thumb-ready`.
-- `persisted-scope` tidak punya feature `protocol-asset`; feature itu diaktifkan di crate `tauri`. Scope folder juga di-allow ulang tiap `init_session`.
+Orientasi (lebar vs tinggi, sudah memperhitungkan rotasi EXIF/video):
+- landscape: lebar > tinggi x 1,02
+- portrait : tinggi > lebar x 1,02
+- square   : selisih lebar/tinggi <= 2%
+Rasio: lebar/tinggi dengan toleransi (Eksak 0,5% / Normal 2% / Longgar 5%).
+Query: ratio:16:9  ratio:1.5  ratio:>1.7  ratio:1.3-1.8  orient:square

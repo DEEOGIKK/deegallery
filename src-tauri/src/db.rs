@@ -121,7 +121,9 @@ pub struct Filter {
     pub size_max: Option<i64>,
     pub date_from: Option<String>, // YYYY-MM-DD (inklusif)
     pub date_to: Option<String>,
-    pub orient: Option<String>,    // "landscape" | "portrait"
+    pub orient: Option<String>,    // "landscape" | "portrait" | "square" (selisih lebar/tinggi <= 2%)
+    pub ratio_min: Option<f64>,    // lebar/tinggi setelah rotasi (inklusif)
+    pub ratio_max: Option<f64>,
     pub dur_min: Option<i64>,      // detik
     pub dur_max: Option<i64>,
     pub exts: Vec<String>,
@@ -167,9 +169,23 @@ fn filter(tab: &str, folder: Option<i64>, f: &Filter) -> (String, Vec<Value>) {
     }
     if !audio {
         match f.orient.as_deref() {
-            Some("landscape") => sql.push_str(" AND m.width > m.height AND m.height > 0"),
-            Some("portrait") => sql.push_str(" AND m.height > m.width AND m.width > 0"),
+            Some("landscape") => sql.push_str(" AND m.height > 0 AND m.width > m.height * 1.02"),
+            Some("portrait") => sql.push_str(" AND m.width > 0 AND m.height > m.width * 1.02"),
+            Some("square") => sql.push_str(
+                " AND m.width > 0 AND m.height > 0 AND m.width <= m.height * 1.02 AND m.height <= m.width * 1.02",
+            ),
             _ => {}
+        }
+    }
+    if !audio && (f.ratio_min.is_some() || f.ratio_max.is_some()) {
+        sql.push_str(" AND m.width > 0 AND m.height > 0");
+        if let Some(v) = f.ratio_min {
+            sql.push_str(" AND (m.width * 1.0 / m.height) >= ?");
+            p.push(Value::Real(v));
+        }
+        if let Some(v) = f.ratio_max {
+            sql.push_str(" AND (m.width * 1.0 / m.height) <= ?");
+            p.push(Value::Real(v));
         }
     }
     if let Some(v) = f.dur_min {
@@ -223,6 +239,27 @@ impl Store {
             )?;
             conn.execute("INSERT OR REPLACE INTO app_state(key, value) VALUES('thumb_retry_v1', '1')", [])?;
         }
+        // Sekali saja: ukur ulang dimensi video (logika rotasi/SAR baru) dan yang sebelumnya gagal.
+        let dims_done = conn
+            .query_row("SELECT 1 FROM app_state WHERE key = 'dims_retry_v2'", [], |_| Ok(()))
+            .is_ok();
+        if !dims_done {
+            conn.execute(
+                "UPDATE media_items SET width = 0, height = 0 WHERE media_type = 'video' OR width < 0",
+                [],
+            )?;
+            conn.execute("INSERT OR REPLACE INTO app_state(key, value) VALUES('dims_retry_v2', '1')", [])?;
+        }
+        // Sekali saja (v3): ukur ulang semua video dengan jalur probe baru (ffprobe penuh -> ffmpeg -> thumbnail).
+        let dims_v3 = conn
+            .query_row("SELECT 1 FROM app_state WHERE key = 'dims_retry_v3'", [], |_| Ok(()))
+            .is_ok();
+        if !dims_v3 {
+            conn.execute("UPDATE media_items SET width = 0, height = 0 WHERE media_type = 'video'", [])?;
+            conn.execute("INSERT OR REPLACE INTO app_state(key, value) VALUES('dims_retry_v3', '1')", [])?;
+        }
+        // Setiap peluncuran: coba lagi yang pernah gagal (-1), supaya tidak "terkunci" selamanya.
+        conn.execute("UPDATE media_items SET width = 0, height = 0 WHERE width < 0", [])?;
         Ok(Store { conn: Mutex::new(conn), thumb_dir, prio: Mutex::new(Vec::new()) })
     }
 
@@ -395,26 +432,30 @@ impl Store {
     }
 
     // ---------- dimensi (orientasi) ----------
-    /// Foto dulu (murah), baru video (butuh ffprobe).
+    /// Foto dan video dicampur (terbaru dulu) supaya keduanya cepat terukur.
     pub fn pending_dims(&self, limit: i64) -> rusqlite::Result<Vec<(i64, String, String)>> {
         let c = self.c();
-        for kind in ["photo", "video"] {
-            let mut st = c.prepare_cached(
-                "SELECT id, file_path, media_type FROM media_items
-                 WHERE width = 0 AND media_type = ?1 ORDER BY taken_at DESC LIMIT ?2",
-            )?;
-            let rows = st.query_map(params![kind, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            let out: Vec<(i64, String, String)> = rows.collect::<rusqlite::Result<_>>()?;
-            if !out.is_empty() {
-                return Ok(out);
-            }
-        }
-        Ok(Vec::new())
+        let mut st = c.prepare_cached(
+            "SELECT id, file_path, media_type FROM media_items
+             WHERE width = 0 AND media_type IN ('photo','video') ORDER BY taken_at DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let out: Vec<(i64, String, String)> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
     }
 
     pub fn set_dims(&self, id: i64, w: i64, h: i64) -> rusqlite::Result<()> {
         self.c().execute("UPDATE media_items SET width = ?1, height = ?2 WHERE id = ?3", params![w, h, id])?;
         Ok(())
+    }
+
+    /// (belum diukur, total foto+video) untuk indikator progres filter bentuk/rasio.
+    pub fn dims_counts(&self) -> rusqlite::Result<(i64, i64)> {
+        self.c().query_row(
+            "SELECT COALESCE(SUM(width = 0), 0), COUNT(*) FROM media_items WHERE media_type IN ('photo','video')",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
     }
 
     // ---------- query timeline / items ----------

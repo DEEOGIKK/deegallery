@@ -33,11 +33,19 @@ struct ThumbProgress {
     total: i64,
 }
 
+pub struct DimsTx(pub Mutex<Sender<()>>);
+
 pub fn start(app: &AppHandle) {
     let (tx, rx) = channel::<()>();
     app.manage(ThumbTx(Mutex::new(tx)));
     let handle = app.clone();
     thread::spawn(move || worker(handle, rx));
+
+    // Pengukuran dimensi punya thread sendiri: tidak menunggu semua thumbnail selesai.
+    let (dtx, drx) = channel::<()>();
+    app.manage(DimsTx(Mutex::new(dtx)));
+    let handle = app.clone();
+    thread::spawn(move || dims_worker(handle, drx));
 }
 
 pub fn wake(app: &AppHandle) {
@@ -46,18 +54,24 @@ pub fn wake(app: &AppHandle) {
             let _ = tx.send(());
         }
     }
+    if let Some(t) = app.try_state::<DimsTx>() {
+        if let Ok(tx) = t.0.lock() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 fn worker(app: AppHandle, rx: Receiver<()>) {
     while rx.recv().is_ok() {
-        loop {
-            while rx.try_recv().is_ok() {}
-            thumbs_pass(&app);
-            // true = ada wake baru (mis. user scroll) -> kerjakan thumbnail dulu, lalu lanjut ukur dimensi
-            if !dims_pass(&app, &rx) {
-                break;
-            }
-        }
+        while rx.try_recv().is_ok() {}
+        thumbs_pass(&app);
+    }
+}
+
+fn dims_worker(app: AppHandle, rx: Receiver<()>) {
+    while rx.recv().is_ok() {
+        while rx.try_recv().is_ok() {}
+        dims_pass(&app);
     }
 }
 
@@ -96,13 +110,26 @@ fn thumbs_pass(app: &AppHandle) {
     }
 }
 
-/// Ukur lebar/tinggi (sadar rotasi EXIF/video) di latar belakang untuk filter landscape/portrait.
-fn dims_pass(app: &AppHandle, rx: &Receiver<()>) -> bool {
+#[derive(Serialize, Clone)]
+struct DimsProgress {
+    pending: i64,
+    total: i64,
+}
+
+fn emit_dims_progress(app: &AppHandle) {
+    let (pending, total) = app.state::<Store>().dims_counts().unwrap_or((0, 0));
+    let _ = app.emit("media://dims-progress", DimsProgress { pending, total });
+}
+
+fn dim_threads() -> usize {
+    (threads() / 2).max(2)
+}
+
+/// Ukur lebar/tinggi (sadar rotasi EXIF/video) untuk filter bentuk/rasio. Hanya membaca header/metadata file.
+fn dims_pass(app: &AppHandle) {
     let mut did = false;
+    let thumb_dir = app.state::<Store>().thumb_dir.clone();
     loop {
-        if rx.try_recv().is_ok() {
-            return true;
-        }
         let jobs = {
             let store = app.state::<Store>();
             store.pending_dims(48).unwrap_or_default()
@@ -111,15 +138,17 @@ fn dims_pass(app: &AppHandle, rx: &Receiver<()>) -> bool {
             break;
         }
         did = true;
-        let n = threads();
+        let n = dim_threads();
         let chunk = (jobs.len() + n - 1) / n;
         let progress = AtomicBool::new(false);
+        let td = &thumb_dir;
         thread::scope(|s| {
             for part in jobs.chunks(chunk) {
                 let progress = &progress;
                 s.spawn(move || {
                     for (id, path, kind) in part {
-                        let (w, h) = probe_dims(path, kind).unwrap_or((-1, -1));
+                        let thumb = td.join(format!("{id}.webp"));
+                        let (w, h) = probe_dims(path, kind, &thumb).unwrap_or((-1, -1));
                         if app.state::<Store>().set_dims(*id, w, h).is_ok() {
                             progress.store(true, Ordering::Relaxed);
                         }
@@ -127,14 +156,15 @@ fn dims_pass(app: &AppHandle, rx: &Receiver<()>) -> bool {
                 });
             }
         });
+        emit_dims_progress(app);
         if !progress.load(Ordering::Relaxed) {
             break;
         }
     }
     if did {
+        emit_dims_progress(app);
         let _ = app.emit("media://dims-done", ());
     }
-    false
 }
 
 fn exif_orientation(path: &str) -> Option<u32> {
@@ -144,7 +174,7 @@ fn exif_orientation(path: &str) -> Option<u32> {
     ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?.value.get_uint(0)
 }
 
-fn probe_dims(path: &str, kind: &str) -> Option<(i64, i64)> {
+fn probe_dims(path: &str, kind: &str, thumb: &Path) -> Option<(i64, i64)> {
     if kind == "photo" {
         if let Ok((w, h)) = image::image_dimensions(path) {
             let swap = exif_orientation(path).map(|o| (5..=8).contains(&o)).unwrap_or(false);
@@ -156,9 +186,96 @@ fn probe_dims(path: &str, kind: &str) -> Option<(i64, i64)> {
         }
         return shell_dims(path);
     }
+    // video: ffprobe -> ffmpeg -i (tanpa ffprobe) -> dimensi thumbnail yang sudah dibuat -> Shell
     ffprobe_dims(path)
+        .or_else(|| ffmpeg_probe_dims(path))
+        .or_else(|| thumb_dims(thumb))
+        .or_else(|| shell_dims(path))
 }
 
+/// Rasio dari file thumbnail webp yang sudah dibuat (ffmpeg sudah auto-rotate), tanpa tool eksternal.
+fn thumb_dims(thumb: &Path) -> Option<(i64, i64)> {
+    let (w, h) = image::image_dimensions(thumb).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w as i64, h as i64))
+}
+
+/// Fallback bila ffprobe tidak ada: parse keluaran stderr `ffmpeg -i` (resolusi, SAR, rotasi).
+fn ffmpeg_probe_dims(path: &str) -> Option<(i64, i64)> {
+    let mut c = Command::new("ffmpeg");
+    c.args(["-hide_banner", "-i", path]).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let out = c.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    let mut dims: Option<(i64, i64)> = None;
+    let mut sar = (1.0f64, 1.0f64);
+    let mut rot = 0.0f64;
+    let mut in_video = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("Stream #") {
+            if in_video && dims.is_some() {
+                break;
+            }
+            in_video = t.contains(" Video:") && !t.contains("attached pic");
+            if !in_video {
+                continue;
+            }
+            for part in t.split(", ") {
+                let tok = part.split_whitespace().next().unwrap_or("");
+                if let Some((a, b)) = tok.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (a.parse::<i64>(), b.parse::<i64>()) {
+                        if w > 0 && h > 0 {
+                            dims = Some((w, h));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(i) = t.find("SAR ") {
+                let s: String = t[i + 4..].chars().take_while(|c| c.is_ascii_digit() || *c == ':').collect();
+                if let Some((a, b)) = s.split_once(':') {
+                    if let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                        if a > 0.0 && b > 0.0 {
+                            sar = (a, b);
+                        }
+                    }
+                }
+            }
+        } else if in_video {
+            if let Some(i) = t.find("rotation of ") {
+                let s: String = t[i + 12..].chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+                if let Ok(v) = s.parse::<f64>() {
+                    rot = v;
+                }
+            } else if t.starts_with("rotate") {
+                if let Some((_, v)) = t.split_once(':') {
+                    if let Ok(v) = v.trim().parse::<f64>() {
+                        rot = v;
+                    }
+                }
+            }
+        }
+    }
+    let (w, h) = dims?;
+    let w = (w as f64 * sar.0 / sar.1).round() as i64;
+    let swap = (rot.round() as i64).abs() % 180 == 90;
+    Some(if swap { (h, w) } else { (w, h) })
+}
+
+fn json_f64(v: Option<&serde_json::Value>) -> Option<f64> {
+    let v = v?;
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
+/// Dimensi TAMPILAN video (seperti yang diputar VLC): lebar x SAR, lalu ditukar bila dirotasi 90/270 derajat
+/// (tag `rotate` lama maupun display-matrix di side data, mis. video iPhone .mov).
 fn ffprobe_dims(path: &str) -> Option<(i64, i64)> {
     let mut c = Command::new("ffprobe");
     c.args([
@@ -166,10 +283,9 @@ fn ffprobe_dims(path: &str) -> Option<(i64, i64)> {
         "error",
         "-select_streams",
         "v:0",
-        "-show_entries",
-        "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+        "-show_streams",
         "-of",
-        "default=noprint_wrappers=1",
+        "json",
         path,
     ])
     .stdin(Stdio::null())
@@ -180,22 +296,35 @@ fn ffprobe_dims(path: &str) -> Option<(i64, i64)> {
         c.creation_flags(0x0800_0000);
     }
     let out = c.output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    let (mut w, mut h, mut rot) = (0i64, 0i64, 0i64);
-    for line in s.lines() {
-        let line = line.trim();
-        if let Some(v) = line.strip_prefix("width=") {
-            w = v.parse().unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("height=") {
-            h = v.parse().unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("TAG:rotate=").or_else(|| line.strip_prefix("rotation=")) {
-            rot = v.parse::<f64>().map(|r| r as i64).unwrap_or(0);
-        }
-    }
-    if w <= 0 || h <= 0 {
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let s = v.get("streams")?.get(0)?;
+    let mut w = json_f64(s.get("width"))?;
+    let h = json_f64(s.get("height"))?;
+    if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    Some(if rot.abs() % 180 == 90 { (h, w) } else { (w, h) })
+    if let Some((a, b)) = s
+        .get("sample_aspect_ratio")
+        .and_then(|x| x.as_str())
+        .and_then(|x| x.split_once(':'))
+    {
+        if let (Ok(a), Ok(b)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+            if a > 0.0 && b > 0.0 {
+                w = w * a / b;
+            }
+        }
+    }
+    let mut rot = json_f64(s.pointer("/tags/rotate")).unwrap_or(0.0);
+    if let Some(list) = s.get("side_data_list").and_then(|x| x.as_array()) {
+        for d in list {
+            if let Some(r) = json_f64(d.get("rotation")) {
+                rot = r;
+            }
+        }
+    }
+    let (w, h) = (w.round() as i64, h.round() as i64);
+    let swap = (rot.round() as i64).abs() % 180 == 90;
+    Some(if swap { (h, w) } else { (w, h) })
 }
 
 /// Fallback HEIC dll: rasio thumbnail Shell sudah cukup untuk menentukan orientasi.

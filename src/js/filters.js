@@ -1,7 +1,10 @@
 // Logika filter murni (tanpa DOM). Filter efektif = panel (UI) + query (kolom cari) digabung.
 export const emptyPanel = () => ({
   kind: null, size_min: null, size_max: null, date_from: null, date_to: null, orient: null, dur_min: null, dur_max: null,
+  ratio_w: null, ratio_h: null, ratio_tol: 2, // rasio lebar:tinggi + toleransi (persen)
 });
+// Bentuk -> rasio acuan (lebar/tinggi). Dipakai bersama toleransi (Eksak/Normal/Longgar).
+const ORIENT_RATIO = { landscape: 16 / 9, portrait: 9 / 16, square: 1 };
 export const F = {
   gallery: { panel: emptyPanel(), q: '' },
   audio: { panel: emptyPanel(), q: '' },
@@ -14,6 +17,7 @@ const mx = (a, b) => (a == null ? b : b == null ? a : Math.max(a, b));
 const mn = (a, b) => (a == null ? b : b == null ? a : Math.min(a, b));
 const smax = (a, b) => (a == null ? b : b == null ? a : a > b ? a : b);
 const smin = (a, b) => (a == null ? b : b == null ? a : a < b ? a : b);
+const rd = (x) => (x == null ? null : +x.toFixed(5));
 
 function num(s, units, def) {
   const m = /^(\d+(?:[.,]\d+)?)([a-z]*)$/.exec(s);
@@ -33,6 +37,30 @@ function range(v, units, def) {
     return a == null || b == null ? null : [a, b];
   }
   return null;
+}
+
+// Rasio: "16:9" | "16/9" | "16x9" | "1.78" -> lebar/tinggi
+function rnum(s) {
+  const m = /^(\d+(?:[.,]\d+)?)(?:[:/x](\d+(?:[.,]\d+)?))?$/.exec(s);
+  if (!m) return null;
+  const a = parseFloat(m[1].replace(',', '.'));
+  if (m[2] == null) return a > 0 ? a : null;
+  const b = parseFloat(m[2].replace(',', '.'));
+  return a > 0 && b > 0 ? a / b : null;
+}
+
+// "16:9" (tepat, pakai toleransi) | ">1.5" | "<1" | "1.3-1.8" | "4:3..16:9"
+function rrange(v) {
+  let m;
+  if ((m = /^>=?(.+)$/.exec(v))) { const a = rnum(m[1]); return a == null ? null : { min: a }; }
+  if ((m = /^<=?(.+)$/.exec(v))) { const b = rnum(m[1]); return b == null ? null : { max: b }; }
+  if ((m = /^(.+?)(?:\.\.|-)(.+)$/.exec(v))) {
+    const a = rnum(m[1]);
+    const b = rnum(m[2]);
+    return a == null || b == null ? null : { min: Math.min(a, b), max: Math.max(a, b) };
+  }
+  const a = rnum(v);
+  return a == null ? null : { val: a };
 }
 
 function dpart(s, end) {
@@ -58,7 +86,11 @@ function drange(v) {
 }
 
 const KIND = { photo: 'photo', foto: 'photo', gambar: 'photo', image: 'photo', img: 'photo', video: 'video', vid: 'video', film: 'video' };
-const ORIENT = { landscape: 'landscape', lanskap: 'landscape', horizontal: 'landscape', portrait: 'portrait', potret: 'portrait', vertikal: 'portrait' };
+const ORIENT = {
+  landscape: 'landscape', lanskap: 'landscape', horizontal: 'landscape',
+  portrait: 'portrait', potret: 'portrait', vertikal: 'portrait',
+  square: 'square', persegi: 'square', kotak: 'square',
+};
 
 function applyKey(r, k, v, raw) {
   let g;
@@ -87,6 +119,12 @@ function applyKey(r, k, v, raw) {
       if (!ORIENT[v]) return false;
       r.orient = ORIENT[v];
       return true;
+    case 'ratio': case 'rasio': case 'aspect':
+      if (!(g = rrange(v))) return false;
+      if (g.val != null) r.ratio_val = g.val;
+      if (g.min != null) r.ratio_min = mx(r.ratio_min, g.min);
+      if (g.max != null) r.ratio_max = mn(r.ratio_max, g.max);
+      return true;
     case 'dur': case 'durasi': case 'duration':
       if (!(g = range(v, DUR_U, 's'))) return false;
       r.dur_min = mx(r.dur_min, g[0]);
@@ -101,7 +139,10 @@ function applyKey(r, k, v, raw) {
 }
 
 export function parseQuery(q) {
-  const r = { kind: null, size_min: null, size_max: null, date_from: null, date_to: null, orient: null, dur_min: null, dur_max: null, exts: [], text: [] };
+  const r = {
+    kind: null, size_min: null, size_max: null, date_from: null, date_to: null, orient: null, dur_min: null, dur_max: null,
+    ratio_val: null, ratio_min: null, ratio_max: null, exts: [], text: [],
+  };
   const toks = q.match(/"[^"]*"|\S+/g) || [];
   for (const t of toks) {
     if (!t.startsWith('"')) {
@@ -115,35 +156,73 @@ export function parseQuery(q) {
   return r;
 }
 
-/** Filter yang dikirim ke backend (panel ∩ query). */
+/** Filter yang dikirim ke backend (panel ∩ query). Rasio = lebar/tinggi setelah rotasi, dikirim sebagai [ratio_min, ratio_max]. */
 export function effective(tab) {
   const { panel: p, q } = F[tab];
   const r = parseQuery(q);
   const audio = tab === 'audio';
+  const tol = (+p.ratio_tol > 0 ? +p.ratio_tol : 2) / 100;
+
+  let rmin = null;
+  let rmax = null;
+  if (!audio) {
+    if (p.ratio_w > 0 && p.ratio_h > 0) {
+      const v = p.ratio_w / p.ratio_h;
+      rmin = v * (1 - tol);
+      rmax = v * (1 + tol);
+    }
+    if (r.ratio_val != null) {
+      rmin = mx(rmin, r.ratio_val * (1 - tol));
+      rmax = mn(rmax, r.ratio_val * (1 + tol));
+    }
+    rmin = mx(rmin, r.ratio_min);
+    rmax = mn(rmax, r.ratio_max);
+    // Landscape = 16:9, Portrait = 9:16, Persegi = 1:1, masing-masing ± toleransi
+    const o = r.orient ?? p.orient;
+    if (o && ORIENT_RATIO[o]) {
+      rmin = mx(rmin, ORIENT_RATIO[o] * (1 - tol));
+      rmax = mn(rmax, ORIENT_RATIO[o] * (1 + tol));
+    }
+  }
+
+  // Durasi di galeri hanya berlaku untuk video (dari panel "Video" atau dur: di kolom cari)
+  const qdur = r.dur_min != null || r.dur_max != null;
+  const kind = audio ? null : r.kind ?? p.kind ?? (qdur ? 'video' : null);
+  const useDur = audio || kind === 'video';
+
   return {
-    kind: audio ? null : r.kind ?? p.kind,
+    kind,
     size_min: mx(p.size_min, r.size_min),
     size_max: mn(p.size_max, r.size_max),
     date_from: smax(p.date_from, r.date_from),
     date_to: smin(p.date_to, r.date_to),
-    orient: audio ? null : r.orient ?? p.orient,
-    dur_min: mx(p.dur_min, r.dur_min),
-    dur_max: mn(p.dur_max, r.dur_max),
+    orient: null, // sudah diterjemahkan ke ratio_min/ratio_max di atas
+    ratio_min: rd(rmin),
+    ratio_max: rd(rmax),
+    dur_min: useDur ? mx(p.dur_min, r.dur_min) : null,
+    dur_max: useDur ? mn(p.dur_max, r.dur_max) : null,
     exts: r.exts,
     text: r.text,
   };
 }
 
 export const hasFilter = (e) =>
-  !!(e.kind || e.orient || e.size_min != null || e.size_max != null || e.date_from || e.date_to || e.dur_min != null || e.dur_max != null || e.exts.length || e.text.length);
+  !!(
+    e.kind || e.orient || e.size_min != null || e.size_max != null || e.date_from || e.date_to ||
+    e.dur_min != null || e.dur_max != null || e.ratio_min != null || e.ratio_max != null ||
+    e.exts.length || e.text.length
+  );
 
-/** Jumlah grup filter aktif di popover (ukuran, tanggal, bentuk/durasi). */
+/** Jumlah grup filter aktif di popover (ukuran, tanggal, bentuk/rasio/durasi). */
 export function panelCount(tab) {
   const p = F[tab].panel;
   return (
     (p.size_min != null || p.size_max != null ? 1 : 0) +
     (p.date_from || p.date_to ? 1 : 0) +
-    (tab === 'audio' ? (p.dur_min != null || p.dur_max != null ? 1 : 0) : p.orient ? 1 : 0)
+    (tab === 'audio'
+      ? (p.dur_min != null || p.dur_max != null ? 1 : 0)
+      : (p.orient ? 1 : 0) + (p.ratio_w > 0 && p.ratio_h > 0 ? 1 : 0) +
+        (p.kind === 'video' && (p.dur_min != null || p.dur_max != null) ? 1 : 0))
   );
 }
 

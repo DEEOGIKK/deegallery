@@ -334,7 +334,21 @@ initFilterUI(async (tab) => {
   grids[tab].scrollToIndex(0);
   saveState(0);
 });
-listen('media://dims-done', () => { if (effective(S.tab).orient) scheduleRefresh(); });
+const geoActive = () => {
+  const e = effective(S.tab);
+  return S.tab === 'gallery' && (e.ratio_min != null || e.ratio_max != null);
+};
+let geoTimer = null;
+listen('media://dims-progress', (e) => {
+  if (!geoActive()) return;
+  const { pending } = e.payload;
+  setStatus(pending > 0 ? `Mengukur dimensi… sisa ${pending.toLocaleString('id-ID')}` : 'Dimensi selesai diukur');
+  // refresh daftar dijarangkan (3 dtk) supaya tidak membebani query saat pengukuran berjalan
+  if (!geoTimer) geoTimer = setTimeout(() => { geoTimer = null; scheduleRefresh(); }, 3000);
+});
+listen('media://dims-done', () => {
+  if (geoActive()) scheduleRefresh();
+});
 
 // ---------- boot: instant session restore ----------
 (async function boot() {
