@@ -1,7 +1,7 @@
 // Logika filter murni (tanpa DOM). Filter efektif = panel (UI) + query (kolom cari) digabung.
 export const emptyPanel = () => ({
   kind: null, size_min: null, size_max: null, date_from: null, date_to: null, orient: null, dur_min: null, dur_max: null,
-  ratio_w: null, ratio_h: null, ratio_tol: 2, exts: [], // rasio lebar:tinggi + toleransi (persen)
+  fav: false, ratio_w: null, ratio_h: null, ratio_tol: 2, exts: [], // rasio lebar:tinggi + toleransi (persen)
 });
 export const F = {
   gallery: { panel: emptyPanel(), q: '' },
@@ -117,6 +117,10 @@ function applyKey(r, k, v, raw) {
       if (!ORIENT[v]) return false;
       r.orient = ORIENT[v];
       return true;
+    case 'fav': case 'favorit':
+      if (!/^(1|ya|yes|true)$/.test(v)) return false;
+      r.fav = true;
+      return true;
     case 'ratio': case 'rasio': case 'aspect':
       if (!(g = rrange(v))) return false;
       if (g.val != null) r.ratio_val = g.val;
@@ -139,7 +143,7 @@ function applyKey(r, k, v, raw) {
 export function parseQuery(q) {
   const r = {
     kind: null, size_min: null, size_max: null, date_from: null, date_to: null, orient: null, dur_min: null, dur_max: null,
-    ratio_val: null, ratio_min: null, ratio_max: null, exts: [], text: [],
+    ratio_val: null, ratio_min: null, ratio_max: null, exts: [], text: [], fav: false,
   };
   const toks = q.match(/"[^"]*"|\S+/g) || [];
   for (const t of toks) {
@@ -212,6 +216,7 @@ export function effective(tab) {
     dur_max: useDur ? mn(p.dur_max, r.dur_max) : null,
     exts,
     text: r.text,
+    fav: !!(p.fav || r.fav),
   };
 }
 
@@ -219,13 +224,14 @@ export const hasFilter = (e) =>
   !!(
     e.kind || e.orient || e.size_min != null || e.size_max != null || e.date_from || e.date_to ||
     e.dur_min != null || e.dur_max != null || e.ratio_min != null || e.ratio_max != null ||
-    e.exts.length || e.text.length
+    e.exts.length || e.text.length || e.fav
   );
 
 /** Jumlah grup filter aktif di popover (ukuran, tanggal, bentuk/rasio/durasi). */
 export function panelCount(tab) {
   const p = F[tab].panel;
   return (
+    (p.fav ? 1 : 0) +
     (p.size_min != null || p.size_max != null ? 1 : 0) +
     (p.date_from || p.date_to ? 1 : 0) +
     (tab === 'audio'

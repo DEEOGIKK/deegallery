@@ -2,6 +2,8 @@ import { VirtualGrid } from './virtual-grid.js';
 import { TimelineScrubber, fmtMonth } from './timeline-scrubber.js';
 import { effective, dumpFilters, restoreFilters } from './filters.js';
 import { initFilterUI, syncFilterUi, updateFilterMeta } from './filter-ui.js';
+import * as ext from './external-import.js';
+import { initSettings, openSettings } from './settings-modal.js';
 
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -9,7 +11,13 @@ const { open: openDialog } = window.__TAURI__.dialog;
 const win = window.__TAURI__.window.getCurrentWindow();
 
 const $ = (s) => document.querySelector(s);
-const S = { tab: 'gallery', folderId: null, folders: [], tl: { gallery: null, audio: null }, seq: {} };
+const S = {
+  selId: null, tab: 'gallery', fid: { gallery: null, audio: null }, scroll: { gallery: 0, audio: 0 },
+  folders: [], tl: { gallery: null, audio: null }, seq: {}, cps: [],
+  // folder terpilih terpisah untuk tiap tab (galeri / audio)
+  get folderId() { return this.fid[this.tab] ?? null; },
+  set folderId(v) { this.fid[this.tab] = v; },
+};
 
 // ---------- helpers ----------
 const base = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
@@ -27,14 +35,21 @@ const ICON_VIDEO = SV('<rect x="6" y="9" width="36" height="30" rx="8"/><path d=
 const ICON_PHOTO = SV('<rect x="6" y="9" width="36" height="30" rx="8"/><circle cx="17" cy="19.5" r="3.2"/><path d="M9 35l10-10 7 7 5-5 8 8"/>');
 
 // ---------- cell renderers ----------
+function starEl() {
+  const s = document.createElement('span');
+  s.className = 'fav';
+  s.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.6l1.9 4.1 4.5.5-3.3 3 .9 4.4L8 11.4 4 13.6l.9-4.4-3.3-3 4.5-.5z" fill="currentColor"/></svg>';
+  return s;
+}
+
 function renderGalleryCell(el, item) {
   el._item = item;
-  const key = item ? item.id + '|' + (item.thumb_path || '') + '|' + item.duration_sec : 'ph';
+  const key = item ? item.id + '|' + (item.thumb_path || '') + '|' + item.duration_sec + '|' + (item.id === S.selId ? 1 : 0) + (item.is_fav ? 1 : 0) : 'ph';
   if (el._key === key) return;
   el._key = key;
   el.textContent = '';
   if (!item) { el.className = 'vcell ph'; return; }
-  el.className = 'vcell ' + item.media_type;
+  el.className = 'vcell ' + item.media_type + (item.id === S.selId ? ' sel' : '');
   el.title = `${item.file_name}\n${fmtDate(item.taken_at)}`;
   if (item.thumb_path) {
     const img = new Image();
@@ -53,19 +68,21 @@ function renderGalleryCell(el, item) {
     b.textContent = '▶ ' + fmtDur(item.duration_sec);
     el.appendChild(b);
   }
+  if (item.is_fav) el.appendChild(starEl());
 }
 
 function renderAudioRow(el, item) {
   el._item = item;
-  const key = item ? item.id + '|' + item.duration_sec : 'ph';
+  const key = item ? item.id + '|' + item.duration_sec + '|' + (item.id === S.selId ? 1 : 0) + (item.is_fav ? 1 : 0) : 'ph';
   if (el._key === key) return;
   el._key = key;
   el.textContent = '';
-  el.className = item ? 'vcell row' : 'vcell row ph';
+  el.className = item ? 'vcell row' + (item.id === S.selId ? ' sel' : '') : 'vcell row ph';
   if (!item) return;
   el.title = 'Klik dua kali untuk membuka di pemutar bawaan sistem';
   for (const [cls, txt] of [
     ['n', item.file_name],
+    ['f', ''],
     ['m', base(item.folder_path)],
     ['m', fmtDate(item.taken_at)],
     ['d', fmtDur(item.duration_sec)],
@@ -74,6 +91,7 @@ function renderAudioRow(el, item) {
     const s = document.createElement('span');
     s.className = cls;
     s.textContent = txt;
+    if (cls === 'f' && item.is_fav) s.appendChild(starEl());
     el.appendChild(s);
   }
 }
@@ -87,6 +105,7 @@ function makeGrid(tab, extra) {
     fetchPage: (offset, limit) => invoke('get_items', { tab, folderId: S.folderId, offset, limit, filter: effective(tab) }),
     onScroll: (i) => S.tab === tab && scrubber.setPosition(i),
     onIdle: (i) => S.tab === tab && saveState(i),
+    onClick: (item) => { S.selId = item.id; grids[tab].render(); },
     onDblClick: openExt, // foto, video, dan audio dibuka di aplikasi eksternal
     onVisible: (ids) => S.tab === tab && invoke('prioritize', { ids }).catch(() => {}),
     ...extra,
@@ -100,14 +119,21 @@ const grids = {
 
 // ---------- state ----------
 function saveState(idx) {
+  if (S.tab === 'external') return;
   const g = grids[S.tab];
   const i = idx ?? g.firstIndex();
   const it = g.peek(i);
-  invoke('set_state', {
+  S.scroll[S.tab] = i;
+  return invoke('set_state', {
     entries: {
       active_tab: S.tab,
       selected_folder_id: S.folderId == null ? 'all' : String(S.folderId),
+      folder_gallery: S.fid.gallery == null ? 'all' : String(S.fid.gallery),
+      folder_audio: S.fid.audio == null ? 'all' : String(S.fid.audio),
       last_scroll_index: String(i),
+      scroll_gallery: String(S.scroll.gallery),
+      scroll_audio: String(S.scroll.audio),
+      last_date: it ? it.date_group : '',
       last_year_month: it ? it.year_month : '',
       ...dumpFilters(),
     },
@@ -115,6 +141,7 @@ function saveState(idx) {
 }
 
 async function loadTimeline(tab) {
+  if (!grids[tab]) return;
   const seq = (S.seq[tab] = (S.seq[tab] || 0) + 1);
   const t = await invoke('get_timeline', { tab, folderId: S.folderId, filter: effective(tab) });
   if (seq !== S.seq[tab]) return; // hasil basi (filter berubah lagi)
@@ -138,25 +165,35 @@ function scheduleRefresh() {
 
 // ---------- tabs ----------
 function applyTabUi() {
+  const isExt = S.tab === 'external';
   $('#tabs').dataset.tab = S.tab;
-  syncFilterUi(S.tab);
+  if (!isExt) { syncFilterUi(S.tab); renderSidebar(); }
   $('#tab-gallery').classList.toggle('active', S.tab === 'gallery');
   $('#tab-audio').classList.toggle('active', S.tab === 'audio');
+  $('#tab-external').classList.toggle('active', isExt);
   $('#gallery-view').hidden = S.tab !== 'gallery';
   $('#audio-view').hidden = S.tab !== 'audio';
+  $('#sidebar').hidden = isExt;
+  $('#center').hidden = isExt;
+  $('#ext').hidden = !isExt;
 }
 
 async function setTab(tab, restoreIdx) {
   S.tab = tab;
   applyTabUi();
+  if (tab === 'external') return ext.onShow();
   grids[tab].layout();
   await loadTimeline(tab);
-  if (restoreIdx) grids[tab].scrollToIndex(restoreIdx);
-  saveState();
+  const ri = restoreIdx ?? S.scroll[tab] ?? 0;
+  if (ri) grids[tab].scrollToIndex(ri);
+  scrubber.setPosition(ri);
+  saveState(ri);
 }
 
 $('#tab-gallery').onclick = () => S.tab !== 'gallery' && setTab('gallery');
 $('#tab-audio').onclick = () => S.tab !== 'audio' && setTab('audio');
+$('#tab-external').onclick = () => S.tab !== 'external' && setTab('external');
+$('#btn-settings').onclick = openSettings;
 
 // ---------- sidebar: daftar folder ----------
 async function selectFolder(id) {
@@ -168,8 +205,12 @@ async function selectFolder(id) {
   saveState(0);
 }
 
+const tabFolders = () => S.folders.filter((f) => f.kind === 'both' || f.kind === S.tab);
+const cnt = (f) => (S.tab === 'audio' ? f.audio_count : f.gallery_count);
+
 function renderSidebar() {
-  if (S.folderId != null && !S.folders.some((f) => f.id === S.folderId)) S.folderId = null;
+  const tf = tabFolders();
+  if (S.folderId != null && !tf.some((f) => f.id === S.folderId)) S.folderId = null;
   const box = $('#folder-list');
   box.textContent = '';
   const mk = (label, count, id, folder) => {
@@ -192,15 +233,15 @@ function renderSidebar() {
     el.onclick = () => selectFolder(id);
     return el;
   };
-  box.appendChild(mk('Semua folder', S.folders.reduce((a, f) => a + f.item_count, 0), null, null));
-  for (const f of S.folders) box.appendChild(mk(base(f.path), f.item_count, f.id, f));
+  box.appendChild(mk('Semua folder', tf.reduce((a, f) => a + cnt(f), 0), null, null));
+  for (const f of tf) box.appendChild(mk(base(f.path), cnt(f), f.id, f));
 }
 
 $('#btn-add-folder').onclick = async () => {
   const sel = await openDialog({ directory: true, multiple: true });
   if (!sel) return;
   setStatus('Memindai…');
-  S.folders = await invoke('add_folders', { paths: Array.isArray(sel) ? sel : [sel] });
+  S.folders = await invoke('add_folders', { paths: Array.isArray(sel) ? sel : [sel], kind: S.tab });
   renderSidebar();
 };
 
@@ -219,17 +260,62 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- klik kanan folder -> keluarkan (dengan konfirmasi ketik nama) ----------
 let ctxFolder = null;
+let ctxItem = null;
 let rmFolder = null;
 
 function hideCtx() { $('#ctx').hidden = true; }
 
-function showCtx(x, y, folder) {
-  ctxFolder = folder;
+function showCtx(x, y, folder, item) {
+  ctxFolder = folder || null;
+  ctxItem = item || null;
   const m = $('#ctx');
+  $('#ctx-remove').hidden = !folder;
+  for (const id of ['#ctx-fav', '#ctx-copypath', '#ctx-copyfile']) $(id).hidden = !item;
+  if (item) $('#ctx-fav').textContent = item.is_fav ? 'Hapus dari favorit' : 'Favoritkan';
   m.hidden = false;
   m.style.left = Math.max(4, Math.min(x, window.innerWidth - m.offsetWidth - 4)) + 'px';
   m.style.top = Math.max(4, Math.min(y, window.innerHeight - m.offsetHeight - 4)) + 'px';
 }
+
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); return; } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = t;
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
+}
+
+$('#ctx-fav').onclick = async () => {
+  const it = ctxItem;
+  hideCtx();
+  if (!it) return;
+  const fav = !it.is_fav;
+  try {
+    await invoke('set_favorite', { path: it.file_path, fav });
+  } catch (e) { return setStatus('Gagal favorit: ' + e); }
+  for (const g of Object.values(grids)) g.patchItem(it.id, { is_fav: fav });
+  setStatus(fav ? 'Ditambahkan ke favorit' : 'Dihapus dari favorit');
+  if (effective(S.tab).fav) scheduleRefresh();
+};
+$('#ctx-copypath').onclick = async () => {
+  const it = ctxItem;
+  hideCtx();
+  if (!it) return;
+  await copyText(it.file_path);
+  setStatus('Path disalin');
+};
+$('#ctx-copyfile').onclick = async () => {
+  const it = ctxItem;
+  hideCtx();
+  if (!it) return;
+  try {
+    await invoke('copy_file_to_clipboard', { path: it.file_path });
+    setStatus('File disalin — siap di-paste');
+  } catch (e) { setStatus('Gagal menyalin file: ' + e); }
+};
 
 $('#ctx-remove').onclick = () => {
   hideCtx();
@@ -263,7 +349,7 @@ $('#rm-ok').onclick = async () => {
   const f = rmFolder;
   if (!f || $('#rm-input').value !== base(f.path)) return;
   closeRm();
-  S.folders = await invoke('remove_folder', { id: f.id });
+  S.folders = await invoke('remove_folder', { id: f.id, tab: S.tab });
   if (S.folderId === f.id) S.folderId = null;
   renderSidebar();
   await loadTimeline(S.tab);
@@ -273,7 +359,16 @@ $('#rm-ok').onclick = async () => {
 document.addEventListener('click', hideCtx);
 document.addEventListener('contextmenu', (e) => {
   e.preventDefault();
-  if (!e.target.closest('.f-item')) hideCtx();
+  if (e.target.closest('.f-item')) return;
+  const cell = e.target.closest('.vcell');
+  const it = cell && cell._item;
+  if (it && it.file_path && (cell.closest('#gallery-view') || cell.closest('#audio-view'))) {
+    S.selId = it.id;
+    grids[S.tab].render();
+    showCtx(e.clientX, e.clientY, null, it);
+    return;
+  }
+  hideCtx();
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
@@ -289,10 +384,17 @@ $('#watermark').onclick = () => invoke('open_profile').catch(() => {});
 
 win.onCloseRequested((e) => {
   e.preventDefault();
+  $('#quit-note').hidden = !ext.isBackupActive();
   $('#quit-modal').hidden = false;
 });
 $('#quit-no').onclick = () => ($('#quit-modal').hidden = true);
-$('#quit-yes').onclick = () => win.destroy();
+// auto-pause backup: tunggu chunk berjalan berhenti & status 'paused' tersimpan, baru tutup
+$('#quit-yes').onclick = async () => {
+  $('#quit-yes').disabled = true;
+  try { await saveState(); } catch {} // simpan posisi scroll terakhir
+  await ext.pauseForExit();
+  win.destroy();
+};
 
 const keepFullscreen = () => win.setFullscreen(true).catch(() => {});
 win.onFocusChanged(({ payload }) => payload && keepFullscreen());
@@ -335,8 +437,9 @@ initFilterUI(async (tab) => {
   saveState(0);
 });
 const geoActive = () => {
-  const e = effective(S.tab);
-  return S.tab === 'gallery' && (e.ratio_min != null || e.ratio_max != null);
+  if (S.tab !== 'gallery') return false;
+  const e = effective('gallery');
+  return e.ratio_min != null || e.ratio_max != null;
 };
 let geoTimer = null;
 listen('media://dims-progress', (e) => {
@@ -353,9 +456,17 @@ listen('media://dims-done', () => {
 // ---------- boot: instant session restore ----------
 (async function boot() {
   const s = await invoke('init_session');
+  initSettings(s.state);
+  ext.init({ setStatus, state: s.state });
   S.folders = s.folders;
-  S.folderId = s.folder_id;
   S.tab = s.tab;
+  const pf = (v) => (v && v !== 'all' && !isNaN(+v) ? +v : null);
+  S.fid.gallery = pf(s.state.folder_gallery);
+  S.fid.audio = pf(s.state.folder_audio);
+  S.folderId = s.folder_id;
+  S.scroll.gallery = parseInt(s.state.scroll_gallery || '0', 10) || 0;
+  S.scroll.audio = parseInt(s.state.scroll_audio || '0', 10) || 0;
+  try { S.cps = JSON.parse(s.state.checkpoints || '[]'); } catch { S.cps = []; }
   restoreFilters(s.state);
   renderSidebar();
   applyTabUi();
@@ -368,8 +479,110 @@ listen('media://dims-done', () => {
   g.seed(s.items_offset, s.items);
   scrubber.setData(s.timeline.buckets, s.timeline.total);
   const idx = parseInt(s.state.last_scroll_index || '0', 10) || 0;
+  S.scroll[S.tab] = idx;
   g.scrollToIndex(idx);
   scrubber.setPosition(idx);
   updateFilterMeta(S.tab, s.timeline.total);
-  if (s.state.last_year_month) setStatus('Terakhir: ' + fmtMonth(s.state.last_year_month));
+  if (s.state.last_date) setStatus('Terakhir: ' + fmtDay(s.state.last_date));
+  else if (s.state.last_year_month) setStatus('Terakhir: ' + fmtMonth(s.state.last_year_month));
 })();
+
+// ---------- jam, tanggal & hari (realtime) di tengah header ----------
+(function clock() {
+  const d = $('#clk-date');
+  const t = $('#clk-time');
+  const tick = () => {
+    const n = new Date();
+    d.textContent = n.toLocaleDateString('id-ID', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' });
+    t.textContent = n.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).replace(/\./g, ':');
+  };
+  tick();
+  setInterval(tick, 1000);
+})();
+
+// ---------- checkpoint posisi scroll (tahun / bulan / hari) ----------
+const dayName = (d) => {
+  const [y, m, dd] = d.split('-').map(Number);
+  return new Date(y, m - 1, dd).toLocaleDateString('id-ID', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' });
+};
+const saveCps = () => invoke('set_state', { entries: { checkpoints: JSON.stringify(S.cps) } }).catch(() => {});
+
+function renderCps() {
+  const box = $('#cp-list');
+  box.textContent = '';
+  if (!S.cps.length) {
+    const e = document.createElement('div');
+    e.className = 'cp-empty';
+    e.textContent = 'Belum ada checkpoint. Scroll ke posisi yang diinginkan lalu klik "Simpan posisi sekarang".';
+    box.appendChild(e);
+    return;
+  }
+  for (const c of S.cps) {
+    const row = document.createElement('div');
+    row.className = 'cp-row';
+    const info = document.createElement('div');
+    info.className = 'cp-info';
+    const n = document.createElement('b');
+    n.textContent = c.name;
+    const m = document.createElement('span');
+    m.textContent = `${c.tab === 'audio' ? 'Audio' : 'Galeri'} · ${dayName(c.date)}`;
+    info.append(n, m);
+    const del = document.createElement('button');
+    del.className = 'ghost cp-del';
+    del.title = 'Hapus checkpoint';
+    del.textContent = '✕';
+    del.onclick = (e) => {
+      e.stopPropagation();
+      S.cps = S.cps.filter((x) => x.id !== c.id);
+      saveCps();
+      renderCps();
+    };
+    row.append(info, del);
+    row.onclick = () => gotoCp(c);
+    box.appendChild(row);
+  }
+}
+
+async function gotoCp(c) {
+  $('#cp-modal').hidden = true;
+  if (S.tab !== c.tab) await setTab(c.tab);
+  const off = await invoke('day_offset', { tab: c.tab, folderId: S.folderId, filter: effective(c.tab), date: c.date });
+  const total = (S.tl[c.tab] && S.tl[c.tab].total) || 0;
+  const idx = Math.max(0, Math.min(off + (c.rank || 0), Math.max(0, total - 1)));
+  grids[c.tab].scrollToIndex(idx);
+  scrubber.setPosition(idx);
+  saveState(idx);
+  setStatus('Checkpoint: ' + dayName(c.date));
+}
+
+async function addCp() {
+  const g = grids[S.tab];
+  const i = g.firstIndex();
+  const it = g.peek(i);
+  if (!it) return setStatus('Tidak ada posisi untuk disimpan');
+  const off = await invoke('day_offset', { tab: S.tab, folderId: S.folderId, filter: effective(S.tab), date: it.date_group });
+  const nm = $('#cp-name').value.trim();
+  S.cps.unshift({
+    id: Date.now(),
+    name: nm || fmtDay(it.date_group),
+    tab: S.tab,
+    date: it.date_group,
+    rank: Math.max(0, i - off),
+    created: Date.now(),
+  });
+  $('#cp-name').value = '';
+  saveCps();
+  renderCps();
+  setStatus('Checkpoint disimpan: ' + fmtDay(it.date_group));
+}
+
+$('#btn-cp').onclick = () => {
+  if (S.tab === 'external') return;
+  renderCps();
+  $('#cp-modal').hidden = false;
+};
+$('#cp-close').onclick = () => ($('#cp-modal').hidden = true);
+$('#cp-add').onclick = addCp;
+$('#cp-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') addCp(); });
+$('#cp-modal').addEventListener('mousedown', (e) => { if (e.target.id === 'cp-modal') e.currentTarget.hidden = true; });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#cp-modal').hidden = true; });

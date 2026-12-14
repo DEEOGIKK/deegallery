@@ -30,6 +30,8 @@ export class VirtualGrid {
       if (el && el._item && this.onDblClick) this.onDblClick(el._item);
     });
     this.spacer.addEventListener('click', (e) => {
+      const hd = e.target.closest('.vhead');
+      if (hd && this.onHeadClick) return this.onHeadClick(hd._lab, e);
       const el = e.target.closest('.vcell');
       if (el && el._item && this.onClick) this.onClick(el._item);
     });

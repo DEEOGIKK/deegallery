@@ -2,7 +2,7 @@ use crate::{
     db::{NewItem, Store},
     thumbnailer,
 };
-use chrono::{Local, NaiveDateTime, TimeZone};
+use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde::Serialize;
 use std::{collections::HashSet, fs, io::BufReader, path::Path, time::UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -28,7 +28,7 @@ struct ScanDone {
     skipped: bool,
 }
 
-fn classify(ext: &str) -> Option<&'static str> {
+pub fn classify(ext: &str) -> Option<&'static str> {
     if PHOTO.contains(&ext) {
         Some("photo")
     } else if VIDEO.contains(&ext) {
@@ -40,7 +40,7 @@ fn classify(ext: &str) -> Option<&'static str> {
     }
 }
 
-fn exif_time(path: &Path) -> Option<i64> {
+pub fn exif_time(path: &Path) -> Option<i64> {
     let file = fs::File::open(path).ok()?;
     let mut rd = BufReader::new(file);
     let exif = exif::Reader::new().read_from_container(&mut rd).ok()?;
@@ -56,7 +56,64 @@ fn exif_time(path: &Path) -> Option<i64> {
     if ts > 0 { Some(ts) } else { None }
 }
 
-fn month_day(ts: i64) -> (String, String) {
+/// Tanggal dari nama file kamera/WA/screenshot: IMG_20241231_153012.jpg, VID-20241231-WA0001.mp4,
+/// PXL_20241231_..., Screenshot_2024-12-31-15-30-12.png, 2024-12-31 15.30.45.mp4. Tanpa jam -> 12:00 lokal.
+pub fn name_date(name: &str) -> Option<i64> {
+    let b = name.as_bytes();
+    let dig = |i: usize| b.get(i).map_or(false, |c| c.is_ascii_digit());
+    let num = |i: usize, n: usize| -> Option<u32> {
+        if (i..i + n).all(|k| dig(k)) {
+            std::str::from_utf8(&b[i..i + n]).ok()?.parse().ok()
+        } else {
+            None
+        }
+    };
+    let is_sep = |c: u8| matches!(c, b'-' | b'_' | b'.');
+    for i in 0..b.len() {
+        if i > 0 && dig(i - 1) {
+            continue;
+        }
+        let Some(y) = num(i, 4) else { continue };
+        if !(1990..=2100).contains(&y) {
+            continue;
+        }
+        let (m, d, end) = if let (Some(m), Some(d)) = (num(i + 4, 2), num(i + 6, 2)) {
+            (m, d, i + 8)
+        } else if b.get(i + 4).map_or(false, |&c| is_sep(c)) && b.get(i + 7) == b.get(i + 4) {
+            match (num(i + 5, 2), num(i + 8, 2)) {
+                (Some(m), Some(d)) => (m, d, i + 10),
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+        if dig(end) {
+            continue; // bagian dari angka yang lebih panjang (mis. epoch)
+        }
+        let Some(date) = NaiveDate::from_ymd_opt(y as i32, m, d) else { continue };
+        let mut t = (12u32, 0u32, 0u32);
+        if end < b.len() && (is_sep(b[end]) || b[end] == b'T' || b[end] == b' ') {
+            let j = end + 1;
+            if let (Some(h), Some(mi), Some(s)) = (num(j, 2), num(j + 2, 2), num(j + 4, 2)) {
+                if h < 24 && mi < 60 && s < 60 {
+                    t = (h, mi, s);
+                }
+            } else if let (Some(h), Some(mi), Some(s)) = (num(j, 2), num(j + 3, 2), num(j + 6, 2)) {
+                if b.get(j + 2) == b.get(j + 5) && h < 24 && mi < 60 && s < 60 {
+                    t = (h, mi, s);
+                }
+            }
+        }
+        let Some(dt) = date.and_hms_opt(t.0, t.1, t.2) else { continue };
+        let Some(ts) = Local.from_local_datetime(&dt).earliest().map(|x| x.timestamp()) else { continue };
+        if ts > 0 {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+pub fn month_day(ts: i64) -> (String, String) {
     let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
         .unwrap_or_default()
         .with_timezone(&Local);
@@ -76,6 +133,7 @@ fn scan(app: &AppHandle, folder_id: i64, root: &str) {
         return;
     }
 
+    let fkind = store.folder_kind(folder_id);
     let existing = store.existing_paths(folder_id).unwrap_or_default();
     let mut seen: HashSet<String> = HashSet::new();
     let mut batch: Vec<NewItem> = Vec::with_capacity(BATCH);
@@ -102,6 +160,10 @@ fn scan(app: &AppHandle, folder_id: i64, root: &str) {
             None => continue,
         };
         let Some(kind) = classify(&ext) else { continue };
+        // Daftar galeri & audio dipisah: folder 'gallery' hanya foto/video, folder 'audio' hanya audio.
+        if (fkind == "gallery" && kind == "audio") || (fkind == "audio" && kind != "audio") {
+            continue;
+        }
         let p = path.to_string_lossy().to_string();
         seen.insert(p.clone());
         if existing.contains_key(&p) {

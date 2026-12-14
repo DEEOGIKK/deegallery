@@ -21,12 +21,14 @@ export class TimelineScrubber {
 
     root.addEventListener('pointerdown', (e) => {
       this.dragging = true;
+      this.handle.classList.add('drag');
       root.setPointerCapture(e.pointerId);
       this._at(e, true);
     });
     root.addEventListener('pointermove', (e) => this._at(e, this.dragging));
     root.addEventListener('pointerup', (e) => {
       this.dragging = false;
+      this.handle.classList.remove('drag');
       root.releasePointerCapture(e.pointerId);
       this.tip.hidden = true;
     });
@@ -44,6 +46,7 @@ export class TimelineScrubber {
   }
 
   setPosition(index) {
+    if (this.dragging) return; // saat drag, handle mengikuti kursor persis
     this.pos = index;
     const h = this.track.clientHeight;
     const y = this.total ? (index / this.total) * h : 0;
@@ -89,13 +92,16 @@ export class TimelineScrubber {
     if (!this.total || !this.buckets.length) return;
     const r = this.track.getBoundingClientRect();
     const y = Math.min(r.height, Math.max(0, e.clientY - r.top));
+    const idx = Math.min(this.total - 1, Math.max(0, Math.round((y / r.height) * this.total)));
     const b = this._bucketAt(y);
     this.tip.hidden = false;
     this.tip.textContent = fmtMonth(b.year_month);
     this.tip.style.transform = `translateY(${this.track.offsetTop + y}px)`;
     if (jump) {
-      this.setPosition(b.offset);
-      this.onJump(b.offset);
+      // handle persis di posisi kursor; grid lompat ke indeks di titik itu (bukan ke awal bulan)
+      this.pos = idx;
+      this.handle.style.transform = `translateY(${this.track.offsetTop + y}px)`;
+      this.onJump(idx);
     }
   }
 }

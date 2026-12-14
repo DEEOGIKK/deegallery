@@ -47,6 +47,7 @@ function markSegs() {
   for (const [sel, val] of [['#seg-kind', p.kind], ['#seg-orient', p.orient]]) {
     for (const b of document.querySelectorAll(sel + ' button')) b.classList.toggle('on', (b.dataset.v || null) === (val ?? null));
   }
+  for (const b of document.querySelectorAll('#seg-fav button')) b.classList.toggle('on', !!b.dataset.v === !!p.fav);
   $('#fg-dur').hidden = !(tab === 'audio' || p.kind === 'video'); // durasi: audio, atau galeri saat "Video" dipilih
   const fx = p.exts || [];
   for (const b of document.querySelectorAll('#seg-fmt button')) {
@@ -157,6 +158,14 @@ export function initFilterUI(cb) {
     $(id).addEventListener('input', on);
     $(id).addEventListener('change', on);
   }
+
+  $('#seg-fav').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    F[tab].panel.fav = !!b.dataset.v;
+    markSegs();
+    fire();
+  });
 
   for (const [sel, key] of [['#seg-kind', 'kind'], ['#seg-orient', 'orient']]) {
     $(sel).addEventListener('click', (e) => {

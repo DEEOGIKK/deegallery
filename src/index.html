@@ -17,7 +17,9 @@
         <i class="pill"></i>
         <button id="tab-gallery" class="tab active">Galeri</button>
         <button id="tab-audio" class="tab">Audio</button>
+        <button id="tab-external" class="tab">External Import</button>
       </div>
+      <div id="clock" aria-live="off"><span id="clk-time"></span><span id="clk-date"></span></div>
       <div id="hdr-right">
         <span id="thumb-prog" hidden>
           <span class="tp-bar"><i id="tp-fill"></i></span>
@@ -25,6 +27,12 @@
         </span>
         <span id="status"></span>
       </div>
+      <button id="btn-cp" class="win" title="Checkpoint posisi scroll" aria-label="Checkpoint">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h8v11L8 10.5l-4 3z"/></svg>
+      </button>
+      <button id="btn-settings" class="win" title="Pengaturan" aria-label="Pengaturan">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/></svg>
+      </button>
       <button id="win-min" class="win" title="Minimize" aria-label="Minimize">
         <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 8h9"/></svg>
       </button>
@@ -74,6 +82,13 @@
               <input id="f-date-from" type="hidden" />
               <span>–</span>
               <input id="f-date-to" type="hidden" />
+            </div>
+          </div>
+          <div class="fgrp" id="fg-fav">
+            <label>Favorit</label>
+            <div id="seg-fav" class="seg" role="group">
+              <button data-v="" class="on">Semua</button>
+              <button data-v="1">Favorit</button>
             </div>
           </div>
           <div class="fgrp" id="fg-orient">
@@ -147,13 +162,13 @@
             Kolom cari: teks = nama file; <code>"liburan bali"</code> frasa; <code>type:foto</code> / <code>type:video</code>;
             <code>ext:jpg,png</code> atau <code>.mp4</code>; <code>size:&gt;5mb</code> <code>size:&lt;500kb</code> <code>size:1mb-10mb</code>;
             <code>date:2025</code> <code>date:2025-08</code> <code>date:2025-01..2025-06</code> <code>date:&gt;2025-03</code>;
-            <code>orient:portrait</code> / <code>landscape</code> / <code>square</code>;
+            <code>fav:ya</code> (hanya favorit); <code>orient:portrait</code> / <code>landscape</code> / <code>square</code>;
             <code>ratio:16:9</code> <code>ratio:1.5</code> <code>ratio:&gt;1.7</code> <code>ratio:1.3-1.8</code>; <code>dur:&lt;5m</code> <code>dur:30s-2m</code> (video). Semua bisa digabung.
           </p>
           <p id="help-audio" class="fhelp" hidden>
             Kolom cari: teks = nama file; <code>"nama lagu"</code> frasa; <code>ext:mp3,flac</code> atau <code>.wav</code>;
             <code>size:&lt;10mb</code> <code>size:5mb-20mb</code>; <code>dur:&gt;3m</code> <code>dur:30s-5m</code>;
-            <code>date:2025</code> <code>date:2025-01..2025-06</code>. Semua bisa digabung.
+            <code>date:2025</code> <code>date:2025-01..2025-06</code>; <code>fav:ya</code>. Semua bisa digabung.
           </p>
             </div>
           </div>
@@ -166,6 +181,7 @@
           <aside id="scrubber"></aside>
         </main>
       </section>
+      <section id="ext" hidden></section>
     </div>
 
     <footer>
@@ -174,6 +190,9 @@
 
     <div id="ctx" hidden>
       <button id="ctx-remove">Keluarkan dari galeri…</button>
+      <button id="ctx-fav" hidden>Favoritkan</button>
+      <button id="ctx-copypath" hidden>Copy path</button>
+      <button id="ctx-copyfile" hidden>Copy</button>
     </div>
 
     <div id="rm-modal" class="overlay" hidden>
@@ -193,10 +212,24 @@
       </div>
     </div>
 
+    <div id="cp-modal" class="overlay" hidden>
+      <div class="dlg">
+        <h3>Checkpoint posisi scroll</h3>
+        <p class="muted">Simpan posisi (tahun, bulan, hari) di tab saat ini, lalu klik untuk kembali ke sana.</p>
+        <div class="cp-add">
+          <input id="cp-name" type="text" autocomplete="off" spellcheck="false" placeholder="Nama (opsional)" />
+          <button id="cp-add">Simpan posisi sekarang</button>
+        </div>
+        <div id="cp-list"></div>
+        <div class="btns"><button id="cp-close">Tutup</button></div>
+      </div>
+    </div>
+
     <div id="quit-modal" class="overlay" hidden>
       <div class="dlg">
         <h3>Tutup deeGallery?</h3>
         <p>Aplikasi akan ditutup. Posisi terakhir Anda sudah tersimpan.</p>
+        <p id="quit-note" hidden>Transfer backup yang sedang berjalan akan dijeda otomatis, lalu dilanjutkan otomatis saat aplikasi dibuka lagi dan perangkat tersambung.</p>
         <div class="btns">
           <button id="quit-no">Batal</button>
           <button id="quit-yes" class="danger">Tutup</button>
