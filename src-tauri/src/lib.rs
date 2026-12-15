@@ -419,7 +419,7 @@ async fn explorer_thumb(
     let dir = store.thumb_dir.join("ext");
     tauri::async_runtime::spawn_blocking(move || explorer::thumb(&dir, &device_id, &root_id, &path, size))
         .await
-        .map_err(err)
+        .map_err(err)?
 }
 
 #[tauri::command]

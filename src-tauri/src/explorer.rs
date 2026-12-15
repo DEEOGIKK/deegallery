@@ -499,30 +499,57 @@ fn hash_of(parts: &[&str]) -> String {
     format!("{:016x}", h.finish())
 }
 
+/// Sesi AFC iOS yang dipakai ulang untuk thumbnail (menghindari handshake house_arrest per gambar).
+static THUMB_AFC: Mutex<Option<(String, Afc)>> = Mutex::new(None);
+
 /// Thumbnail ~160px untuk file di Explorer (di-cache). USB: gambar; MTP: thumbnail bawaan perangkat (termasuk video);
-/// iOS: JPG/PNG/WebP/GIF (HEIC & video tidak didekode).
-pub fn thumb(dir: &Path, dev: &str, root: &str, path: &str, size: u64) -> Option<String> {
-    match kind(dev).ok()? {
+/// iOS: JPG/PNG/WebP/GIF (HEIC & video tidak didekode). Ok(None) = jenis file tidak didukung; Err = gagal (ditampilkan di UI).
+pub fn thumb(dir: &Path, dev: &str, root: &str, path: &str, size: u64) -> Result<Option<String>, String> {
+    match kind(dev)? {
         Kind::Usb(r) => {
-            usb_check(&r, path).ok()?;
-            devices::thumb(dev, path, dir)
+            usb_check(&r, path)?;
+            Ok(devices::thumb(dev, path, dir))
         }
-        Kind::Mtp(_) => devices::thumb(dev, path, dir),
+        Kind::Mtp(_) => Ok(devices::thumb(dev, path, dir)),
         Kind::Ios(u) => {
-            let ext = Path::new(path).extension()?.to_str()?.to_lowercase();
+            let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).unwrap_or_default();
             if !["jpg", "jpeg", "png", "webp", "gif"].contains(&ext.as_str()) {
-                return None;
+                return Ok(None);
             }
-            fs::create_dir_all(dir).ok()?;
+            fs::create_dir_all(dir).map_err(s)?;
             let out = dir.join(format!("xe_{}.jpg", hash_of(&[dev, root, path, &size.to_string()])));
             if out.is_file() {
-                return Some(out.to_string_lossy().to_string());
+                return Ok(Some(out.to_string_lossy().to_string()));
             }
-            let mut a = Afc::app(&u, root).ok()?;
-            let data = a.read_all(path, 40 * 1024 * 1024).ok()?;
-            let img = image::load_from_memory(&data).ok()?;
-            img.thumbnail(160, 160).to_rgb8().save_with_format(&out, image::ImageFormat::Jpeg).ok()?;
-            Some(out.to_string_lossy().to_string())
+            let key = format!("{dev}|{root}");
+            let data = {
+                let mut g = THUMB_AFC.lock().unwrap_or_else(|e| e.into_inner());
+                let mut last = String::new();
+                let mut got = None;
+                for _ in 0..2 {
+                    if !matches!(&*g, Some((k, _)) if *k == key) {
+                        *g = Some((key.clone(), Afc::app(&u, root)?));
+                    }
+                    match g.as_mut().map(|x| x.1.read_all(path, 40 * 1024 * 1024)) {
+                        Some(Ok(d)) => {
+                            got = Some(d);
+                            break;
+                        }
+                        Some(Err(e)) => {
+                            last = e;
+                            *g = None; // sesi mungkin kedaluwarsa -> sambung ulang sekali
+                        }
+                        None => {}
+                    }
+                }
+                got.ok_or_else(|| format!("baca file gagal: {last}"))?
+            };
+            let img = image::load_from_memory(&data).map_err(|e| format!("dekode gambar gagal: {e}"))?;
+            img.thumbnail(160, 160)
+                .to_rgb8()
+                .save_with_format(&out, image::ImageFormat::Jpeg)
+                .map_err(|e| format!("simpan thumbnail gagal: {e}"))?;
+            Ok(Some(out.to_string_lossy().to_string()))
         }
     }
 }

@@ -201,7 +201,12 @@ export function createExplorer(root, { setStatus = () => {} } = {}) {
           E.thumbs.set(ck, v);
           grid.patchItem(id, { thumb_path: v });
         })
-        .catch(() => { if (seq === E.seq) E.thumbs.set(ck, '-'); })
+        .catch((e) => {
+          if (seq !== E.seq) return;
+          E.thumbs.set(ck, '-');
+          grid.patchItem(id, { thumb_path: '-' });
+          if (!E.thumbErr) { E.thumbErr = true; setStatus('Thumbnail gagal: ' + e); }
+        })
         .finally(() => { E.tb--; pump(); });
     }
   }
