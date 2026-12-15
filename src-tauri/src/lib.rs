@@ -1,6 +1,8 @@
 mod backup;
 mod db;
 mod devices;
+mod explorer;
+mod ios_explorer;
 mod scanner;
 mod thumbnailer;
 
@@ -307,19 +309,133 @@ async fn scan_external_device(app: AppHandle, device_id: String, scan_id: u64) -
     if backup::is_active(&app) {
         return Err("DEFER: backup sedang berjalan, pemindaian ditunda".into());
     }
-    devices::begin_scan(scan_id);
+    let ctl = devices::begin_scan(scan_id, &device_id);
     tauri::async_runtime::spawn_blocking(move || {
         let (a, dev) = (app.clone(), device_id.clone());
         let cb: devices::OnBatch = Box::new(move |items| {
             let _ = a.emit("external://batch-items", ExtBatch { scan_id, device_id: dev.clone(), items });
         });
-        let (total, error) = match devices::scan(&device_id, scan_id, cb) {
+        let (total, error) = match devices::scan(&device_id, scan_id, &ctl, cb) {
             Ok(n) => (n, None),
             Err(e) => (0, Some(e)),
         };
+        devices::end_scan(&device_id, scan_id);
         let _ = app.emit("external://scan-done", ExtScanDone { scan_id, device_id, total, error });
     });
     Ok(())
+}
+
+#[derive(Serialize, Clone)]
+struct ExtPaused {
+    device_id: String,
+    paused: bool,
+}
+
+/// Jeda pemindaian media (worker tidur di Condvar, tidak memakai CPU). Explorer tetap bisa dipakai.
+#[tauri::command]
+async fn pause_external_scan(app: AppHandle, device_id: String) -> Result<(), String> {
+    if devices::set_paused(&device_id, true) {
+        let _ = app.emit("external://scan-paused", ExtPaused { device_id, paused: true });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_external_scan(app: AppHandle, device_id: String) -> Result<(), String> {
+    if devices::set_paused(&device_id, false) {
+        let _ = app.emit("external://scan-paused", ExtPaused { device_id, paused: false });
+    }
+    Ok(())
+}
+
+/// Hanya dipanggil saat ganti perangkat / menutup aplikasi. Pindah sub-tab TIDAK boleh memanggil ini.
+#[tauri::command]
+async fn cancel_external_scan(device_id: String) -> Result<(), String> {
+    devices::cancel_scan(&device_id);
+    Ok(())
+}
+
+// ---------- Explorer (iOS File Sharing / USB / MTP) ----------
+#[tauri::command]
+async fn explorer_list_roots(device_id: String) -> Result<Vec<explorer::Root>, String> {
+    tauri::async_runtime::spawn_blocking(move || explorer::list_roots(&device_id)).await.map_err(err)?
+}
+
+#[tauri::command]
+async fn explorer_list_dir(device_id: String, root_id: String, path: String) -> Result<Vec<explorer::Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || explorer::list_dir(&device_id, &root_id, &path)).await.map_err(err)?
+}
+
+#[tauri::command]
+async fn explorer_export_to_pc(
+    app: AppHandle,
+    device_id: String,
+    root_id: String,
+    items: Vec<explorer::Sel>,
+    dest_dir: String,
+) -> Result<explorer::Summary, String> {
+    tauri::async_runtime::spawn_blocking(move || explorer::export(&app, &device_id, &root_id, items, &dest_dir))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+async fn explorer_import_from_pc(
+    app: AppHandle,
+    device_id: String,
+    root_id: String,
+    local_paths: Vec<String>,
+    remote_dir: String,
+) -> Result<explorer::Summary, String> {
+    tauri::async_runtime::spawn_blocking(move || explorer::import(&app, &device_id, &root_id, local_paths, &remote_dir))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+async fn explorer_mkdir(device_id: String, root_id: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || explorer::mkdir(&device_id, &root_id, &path)).await.map_err(err)?
+}
+
+#[tauri::command]
+async fn explorer_delete(device_id: String, root_id: String, paths: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || explorer::delete(&device_id, &root_id, paths)).await.map_err(err)?
+}
+
+#[tauri::command]
+async fn explorer_cancel_transfer() -> Result<(), String> {
+    explorer::cancel_transfer();
+    Ok(())
+}
+
+#[tauri::command]
+async fn explorer_thumb(
+    store: State<'_, Store>,
+    device_id: String,
+    root_id: String,
+    path: String,
+    size: u64,
+) -> Result<Option<String>, String> {
+    let dir = store.thumb_dir.join("ext");
+    tauri::async_runtime::spawn_blocking(move || explorer::thumb(&dir, &device_id, &root_id, &path, size))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn explorer_open_file(
+    app: AppHandle,
+    store: State<'_, Store>,
+    device_id: String,
+    root_id: String,
+    path: String,
+    name: String,
+) -> Result<(), String> {
+    let dir = store.thumb_dir.join("ext");
+    let p = tauri::async_runtime::spawn_blocking(move || explorer::open_path(&dir, &device_id, &root_id, &path, &name))
+        .await
+        .map_err(err)??;
+    app.opener().open_path(p, None::<&str>).map_err(err)
 }
 
 #[tauri::command]
@@ -429,6 +545,18 @@ pub fn run() {
             prioritize,
             list_external_devices,
             scan_external_device,
+            pause_external_scan,
+            resume_external_scan,
+            cancel_external_scan,
+            explorer_list_roots,
+            explorer_list_dir,
+            explorer_export_to_pc,
+            explorer_import_from_pc,
+            explorer_mkdir,
+            explorer_delete,
+            explorer_cancel_transfer,
+            explorer_thumb,
+            explorer_open_file,
             get_external_thumb,
             open_external_device_file,
             get_backed_up,

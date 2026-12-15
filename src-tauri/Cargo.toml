@@ -24,6 +24,12 @@ chrono = "0.4"
 kamadak-exif = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 tauri-plugin-fs = "2.8.0"
+# Protokol iTunes / Apple Devices (pure Rust): usbmuxd -> lockdownd -> installation_proxy -> house_arrest -> afc
+# Sesuaikan versi/fitur dengan `cargo add idevice` bila resolver menolak.
+idevice = { version = "0.1", features = ["usbmuxd", "installation_proxy", "house_arrest", "afc", "springboardservices"] }
+plist = "1"
+tokio = { version = "1", features = ["io-util"] }
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

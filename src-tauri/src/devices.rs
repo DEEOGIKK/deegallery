@@ -1,23 +1,28 @@
 //! Abstraksi perangkat eksternal: flashdisk/SD (DRIVE_REMOVABLE) dan MTP/PTP (WPD: Android, iPhone/iPad).
 //! Semua operasi WPD berjalan di SATU thread pekerja (antrean) supaya driver MTP tidak diakses paralel.
-use crate::{db::ExtItem, scanner};
+use crate::{
+    db::ExtItem,
+    explorer::{Entry, Root},
+    ios_explorer, scanner,
+};
 use serde::Serialize;
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{hash_map::DefaultHasher, HashMap},
     fs,
     hash::{Hash, Hasher},
     io::{Read, Write},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Condvar, Mutex, OnceLock,
     },
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 use walkdir::WalkDir;
 
 pub const USB: &str = "usb:";
 pub const MTP: &str = "mtp:";
+pub const IOS: &str = "ios:";
 const CHUNK: usize = 256 * 1024;
 const BATCH: usize = 100;
 
@@ -57,11 +62,88 @@ pub type OnBatch = Box<dyn FnMut(Vec<ExtItem>) + Send>;
 pub type OnBytes = Box<dyn FnMut(u64) + Send>;
 
 static CURRENT_SCAN: AtomicU64 = AtomicU64::new(0);
-pub fn begin_scan(id: u64) {
-    CURRENT_SCAN.store(id, Ordering::SeqCst);
-}
 fn scan_alive(id: u64) -> bool {
     CURRENT_SCAN.load(Ordering::SeqCst) == id
+}
+
+/// Kontrol pause/resume/cancel untuk satu sesi pemindaian media perangkat.
+/// Worker menunggu di Condvar saat dijeda (tanpa memakan CPU) dan tetap melayani pekerjaan lain (Explorer) lewat `tick`.
+pub struct ScanControl {
+    pub scan_id: u64,
+    paused: AtomicBool,
+    cancelled: AtomicBool,
+    m: Mutex<()>,
+    cv: Condvar,
+}
+
+impl ScanControl {
+    fn new(scan_id: u64) -> Self {
+        Self { scan_id, paused: AtomicBool::new(false), cancelled: AtomicBool::new(false), m: Mutex::new(()), cv: Condvar::new() }
+    }
+    fn set_paused(&self, p: bool) {
+        self.paused.store(p, Ordering::Release);
+        if !p {
+            self.cv.notify_all();
+        }
+    }
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
+        self.cv.notify_all();
+    }
+    /// true = lanjut memindai; false = berhenti (dibatalkan / digantikan scan baru).
+    /// Saat dijeda: tidur di Condvar, dibangunkan tiap 120 ms hanya untuk menjalankan `tick`.
+    pub fn gate(&self, scan_id: u64, tick: &mut dyn FnMut()) -> bool {
+        loop {
+            if self.cancelled.load(Ordering::Acquire) || !scan_alive(scan_id) {
+                return false;
+            }
+            if !self.paused.load(Ordering::Acquire) {
+                return true;
+            }
+            tick();
+            let g = self.m.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.cv.wait_timeout(g, Duration::from_millis(120));
+        }
+    }
+}
+
+static CONTROLS: OnceLock<Mutex<HashMap<String, Arc<ScanControl>>>> = OnceLock::new();
+fn controls() -> std::sync::MutexGuard<'static, HashMap<String, Arc<ScanControl>>> {
+    CONTROLS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Mulai sesi scan baru; scan lama (perangkat mana pun) dihentikan.
+pub fn begin_scan(scan_id: u64, device_id: &str) -> Arc<ScanControl> {
+    CURRENT_SCAN.store(scan_id, Ordering::SeqCst);
+    let c = Arc::new(ScanControl::new(scan_id));
+    let mut m = controls();
+    for (_, old) in m.drain() {
+        old.cancel();
+    }
+    m.insert(device_id.to_string(), c.clone());
+    c
+}
+pub fn end_scan(device_id: &str, scan_id: u64) {
+    let mut m = controls();
+    if m.get(device_id).map_or(false, |c| c.scan_id == scan_id) {
+        m.remove(device_id);
+    }
+}
+/// true bila ada sesi scan aktif untuk perangkat itu.
+pub fn set_paused(device_id: &str, paused: bool) -> bool {
+    match controls().get(device_id) {
+        Some(c) => {
+            c.set_paused(paused);
+            true
+        }
+        None => false,
+    }
+}
+pub fn cancel_scan(device_id: &str) {
+    if let Some(c) = controls().remove(device_id) {
+        c.cancel();
+    }
 }
 
 fn s<E: ToString>(e: E) -> String {
@@ -70,7 +152,7 @@ fn s<E: ToString>(e: E) -> String {
 
 /// exact=true bila tanggal berasal dari EXIF. Selain itu, tanggal di nama file (IMG_20241231_...) lebih dipercaya
 /// daripada tanggal file di perangkat, karena yang terakhir sering berisi waktu salin/unduh, bukan waktu ambil.
-fn make_item(source_id: String, file_name: String, size: i64, taken_at: i64, exact: bool) -> Option<ExtItem> {
+pub(crate) fn make_item(source_id: String, file_name: String, size: i64, taken_at: i64, exact: bool) -> Option<ExtItem> {
     let ext = Path::new(&file_name).extension()?.to_str()?.to_lowercase();
     let kind = scanner::classify(&ext)?;
     let taken_at = if exact { taken_at } else { scanner::name_date(&file_name).unwrap_or(taken_at) };
@@ -92,10 +174,26 @@ fn make_item(source_id: String, file_name: String, size: i64, taken_at: i64, exa
 /// jadi pakai cache terakhir bila tidak segera dijawab (cache diperbarui begitu antrean sempat memprosesnya).
 pub fn list(busy: bool) -> Result<Vec<DeviceInfo>, String> {
     let mut v = usb_list();
+    let mut ios = ios_explorer::list_devices().unwrap_or_default();
     if let Ok(mut m) = wpd::list(busy) {
+        if !ios.is_empty() {
+            // iPhone/iPad yang sudah terdeteksi via usbmuxd tidak ditampilkan dobel sebagai MTP (WPD)
+            m.retain(|x| {
+                let t = format!("{} {}", x.name, x.detail).to_lowercase();
+                !(t.contains("apple") || t.contains("iphone") || t.contains("ipad"))
+            });
+        }
         v.append(&mut m);
     }
+    v.append(&mut ios);
     Ok(v)
+}
+
+pub fn mtp_roots(id: &str) -> Result<Vec<Root>, String> {
+    wpd::roots(id.to_string())
+}
+pub fn mtp_list(id: &str, oid: &str) -> Result<Vec<Entry>, String> {
+    wpd::list_dir(id.to_string(), oid.to_string())
 }
 
 #[cfg(windows)]
@@ -141,7 +239,7 @@ fn usb_list() -> Vec<DeviceInfo> {
 }
 
 // ---------------------------------------------------------------- scan
-pub fn scan(device_id: &str, scan_id: u64, mut on_batch: OnBatch) -> Result<usize, String> {
+pub fn scan(device_id: &str, scan_id: u64, ctl: &Arc<ScanControl>, mut on_batch: OnBatch) -> Result<usize, String> {
     if let Some(root) = device_id.strip_prefix(USB) {
         let mut batch = Vec::with_capacity(BATCH);
         let mut total = 0usize;
@@ -150,7 +248,7 @@ pub fn scan(device_id: &str, scan_id: u64, mut on_batch: OnBatch) -> Result<usiz
             !(e.depth() > 0 && (n == "System Volume Information" || n.starts_with("$RECYCLE")))
         });
         for entry in it.filter_map(|e| e.ok()) {
-            if !scan_alive(scan_id) {
+            if !ctl.gate(scan_id, &mut || {}) {
                 return Ok(total);
             }
             if !entry.file_type().is_file() {
@@ -185,7 +283,9 @@ pub fn scan(device_id: &str, scan_id: u64, mut on_batch: OnBatch) -> Result<usiz
         }
         Ok(total)
     } else if let Some(id) = device_id.strip_prefix(MTP) {
-        wpd::scan(id.to_string(), scan_id, on_batch)
+        wpd::scan(id.to_string(), scan_id, ctl.clone(), on_batch)
+    } else if let Some(udid) = device_id.strip_prefix(IOS) {
+        ios_explorer::scan_media(udid, scan_id, ctl, &mut on_batch)
     } else {
         Err("id perangkat tidak dikenal".into())
     }
@@ -215,6 +315,8 @@ pub fn thumb(device_id: &str, source_id: &str, out_dir: &Path) -> Option<String>
         img.thumbnail(160, 160).to_rgb8().save_with_format(&out, image::ImageFormat::Jpeg).is_ok()
     } else if let Some(id) = device_id.strip_prefix(MTP) {
         wpd::thumb(id.to_string(), source_id.to_string(), out.clone())
+    } else if let Some(udid) = device_id.strip_prefix(IOS) {
+        ios_explorer::thumb(udid, source_id, &out)
     } else {
         false
     };
@@ -250,6 +352,8 @@ pub fn copy(device_id: &str, source_id: &str, out: &Path, ctl: &Ctl, mut on_byte
         Ok(CopyEnd::Done)
     } else if let Some(id) = device_id.strip_prefix(MTP) {
         wpd::copy(id.to_string(), source_id.to_string(), out.to_path_buf(), ctl.clone(), on_bytes)
+    } else if let Some(udid) = device_id.strip_prefix(IOS) {
+        ios_explorer::copy_media(udid, source_id, out, ctl, on_bytes)
     } else {
         Err("id perangkat tidak dikenal".into())
     }
@@ -262,6 +366,7 @@ pub fn copy(device_id: &str, source_id: &str, out: &Path, ctl: &Ctl, mut on_byte
 mod wpd {
     use super::*;
     use std::{
+        collections::VecDeque,
         ffi::c_void,
         path::PathBuf,
         sync::{
@@ -280,7 +385,9 @@ mod wpd {
 
     enum Job {
         List(Sender<Result<Vec<DeviceInfo>, String>>),
-        Scan { dev: String, id: u64, on_batch: OnBatch, done: Sender<Result<usize, String>> },
+        Scan { dev: String, id: u64, ctl: Arc<ScanControl>, on_batch: OnBatch, done: Sender<Result<usize, String>> },
+        Roots { dev: String, done: Sender<Result<Vec<Root>, String>> },
+        Dir { dev: String, oid: String, done: Sender<Result<Vec<Entry>, String>> },
         Thumb { dev: String, oid: String, out: PathBuf, done: Sender<bool> },
         Copy { dev: String, oid: String, out: PathBuf, ctl: Ctl, on_bytes: OnBytes, done: Sender<Result<CopyEnd, String>> },
     }
@@ -330,9 +437,19 @@ mod wpd {
         cache_set(&v);
         Ok(v)
     }
-    pub fn scan(dev: String, id: u64, on_batch: OnBatch) -> Result<usize, String> {
+    pub fn scan(dev: String, id: u64, ctl: Arc<ScanControl>, on_batch: OnBatch) -> Result<usize, String> {
         let (t, r) = channel();
-        tx().send(Job::Scan { dev, id, on_batch, done: t }).map_err(s)?;
+        tx().send(Job::Scan { dev, id, ctl, on_batch, done: t }).map_err(s)?;
+        r.recv().map_err(s)?
+    }
+    pub fn roots(dev: String) -> Result<Vec<Root>, String> {
+        let (t, r) = channel();
+        tx().send(Job::Roots { dev, done: t }).map_err(s)?;
+        r.recv().map_err(s)?
+    }
+    pub fn list_dir(dev: String, oid: String) -> Result<Vec<Entry>, String> {
+        let (t, r) = channel();
+        tx().send(Job::Dir { dev, oid, done: t }).map_err(s)?;
         r.recv().map_err(s)?
     }
     pub fn thumb(dev: String, oid: String, out: PathBuf) -> bool {
@@ -348,34 +465,76 @@ mod wpd {
         r.recv().map_err(s)?
     }
 
+    type Cur = Option<(String, IPortableDevice)>;
+
     fn worker(rx: Receiver<Job>) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let mut cur: Option<(String, IPortableDevice)> = None;
-        while let Ok(job) = rx.recv() {
-            match job {
-                Job::List(done) => {
-                    let _ = done.send(unsafe { list_devices() });
+        let mut cur: Cur = None;
+        let mut pending: VecDeque<Job> = VecDeque::new();
+        loop {
+            let job = match pending.pop_front() {
+                Some(j) => j,
+                None => match rx.recv() {
+                    Ok(j) => j,
+                    Err(_) => break,
+                },
+            };
+            run(job, &mut cur, &rx, &mut pending);
+        }
+    }
+
+    /// Dipanggil dari dalam loop scan (tiap batch, dan terus-menerus saat dijeda): pekerjaan lain
+    /// (Explorer, thumbnail, backup) disisipkan di sini; scan baru ditunda sampai scan berjalan selesai.
+    fn interleave(rx: &Receiver<Job>, cur: &mut Cur, pending: &mut VecDeque<Job>) {
+        while let Ok(job) = rx.try_recv() {
+            if matches!(job, Job::Scan { .. }) {
+                pending.push_back(job);
+            } else {
+                run(job, cur, rx, pending);
+            }
+        }
+    }
+
+    fn run(job: Job, cur: &mut Cur, rx: &Receiver<Job>, pending: &mut VecDeque<Job>) {
+        match job {
+            Job::List(done) => {
+                let _ = done.send(unsafe { list_devices() });
+            }
+            Job::Scan { dev, id, ctl, mut on_batch, done } => {
+                let r = get_dev(cur, &dev).and_then(|d| unsafe {
+                    scan_dev(&d, id, &ctl, &mut on_batch, &mut || interleave(rx, &mut *cur, &mut *pending))
+                });
+                if r.is_err() {
+                    *cur = None;
                 }
-                Job::Scan { dev, id, mut on_batch, done } => {
-                    let r = get_dev(&mut cur, &dev).and_then(|d| unsafe { scan_dev(&d, id, &mut on_batch) });
-                    if r.is_err() {
-                        cur = None;
-                    }
-                    let _ = done.send(r);
+                let _ = done.send(r);
+            }
+            Job::Roots { dev, done } => {
+                let r = get_dev(cur, &dev).and_then(|d| unsafe { roots_dev(&d) });
+                if r.is_err() {
+                    *cur = None;
                 }
-                Job::Thumb { dev, oid, out, done } => {
-                    let ok = get_dev(&mut cur, &dev).map(|d| unsafe { thumb_dev(&d, &oid, &out) }).unwrap_or(false);
-                    let _ = done.send(ok);
+                let _ = done.send(r);
+            }
+            Job::Dir { dev, oid, done } => {
+                let r = get_dev(cur, &dev).and_then(|d| unsafe { children(&d, &oid) });
+                if r.is_err() {
+                    *cur = None;
                 }
-                Job::Copy { dev, oid, out, ctl, mut on_bytes, done } => {
-                    let r = get_dev(&mut cur, &dev).and_then(|d| unsafe { copy_dev(&d, &oid, &out, &ctl, &mut on_bytes) });
-                    if r.is_err() {
-                        cur = None; // sesi mungkin terputus -> buka ulang pada percobaan berikutnya
-                    }
-                    let _ = done.send(r);
+                let _ = done.send(r);
+            }
+            Job::Thumb { dev, oid, out, done } => {
+                let ok = get_dev(cur, &dev).map(|d| unsafe { thumb_dev(&d, &oid, &out) }).unwrap_or(false);
+                let _ = done.send(ok);
+            }
+            Job::Copy { dev, oid, out, ctl, mut on_bytes, done } => {
+                let r = get_dev(cur, &dev).and_then(|d| unsafe { copy_dev(&d, &oid, &out, &ctl, &mut on_bytes) });
+                if r.is_err() {
+                    *cur = None; // sesi mungkin terputus -> buka ulang pada percobaan berikutnya
                 }
+                let _ = done.send(r);
             }
         }
     }
@@ -469,7 +628,13 @@ mod wpd {
         if ts > 0 { Some(ts) } else { None }
     }
 
-    unsafe fn scan_dev(dev: &IPortableDevice, scan_id: u64, on_batch: &mut OnBatch) -> Result<usize, String> {
+    unsafe fn scan_dev(
+        dev: &IPortableDevice,
+        scan_id: u64,
+        ctl: &ScanControl,
+        on_batch: &mut OnBatch,
+        tick: &mut dyn FnMut(),
+    ) -> Result<usize, String> {
         let content = dev.Content().map_err(s)?;
         let props = content.Properties().map_err(s)?;
         let keys: IPortableDeviceKeyCollection =
@@ -488,7 +653,8 @@ mod wpd {
         let mut batch: Vec<ExtItem> = Vec::new();
         let mut total = 0usize;
         while let Some(parent) = stack.pop() {
-            if !scan_alive(scan_id) {
+            tick();
+            if !ctl.gate(scan_id, tick) {
                 break;
             }
             let wp = wide(&parent);
@@ -531,7 +697,8 @@ mod wpd {
                         }
                     }
                 }
-                if !scan_alive(scan_id) {
+                tick();
+                if !ctl.gate(scan_id, tick) {
                     break;
                 }
             }
@@ -540,6 +707,69 @@ mod wpd {
             on_batch(batch);
         }
         Ok(total)
+    }
+
+    /// Isi satu folder (atau objek DEVICE) untuk Explorer; path entri = Object ID WPD.
+    unsafe fn children(dev: &IPortableDevice, parent: &str) -> Result<Vec<Entry>, String> {
+        let content = dev.Content().map_err(s)?;
+        let props = content.Properties().map_err(s)?;
+        let keys: IPortableDeviceKeyCollection =
+            CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER).map_err(s)?;
+        for k in [
+            &WPD_OBJECT_CONTENT_TYPE,
+            &WPD_OBJECT_ORIGINAL_FILE_NAME,
+            &WPD_OBJECT_NAME,
+            &WPD_OBJECT_SIZE,
+            &WPD_OBJECT_DATE_MODIFIED,
+        ] {
+            keys.Add(k).map_err(s)?;
+        }
+        let wp = wide(parent);
+        let en = content.EnumObjects(0, PCWSTR(wp.as_ptr()), None::<&IPortableDeviceValues>).map_err(s)?;
+        let mut out = Vec::new();
+        loop {
+            let mut ids = [PWSTR::null(); 32];
+            let mut got = 0u32;
+            let hr = en.Next(&mut ids, &mut got);
+            if hr.is_err() || got == 0 {
+                break;
+            }
+            for p in ids.iter().take(got as usize) {
+                let oid = p.to_string().unwrap_or_default();
+                let vals = props.GetValues(PCWSTR(p.0), &keys);
+                CoTaskMemFree(Some(p.0 as *const c_void));
+                let Ok(vals) = vals else { continue };
+                let ct = vals.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE).ok();
+                let mut name = gs(&vals, &WPD_OBJECT_ORIGINAL_FILE_NAME).or_else(|| gs(&vals, &WPD_OBJECT_NAME)).unwrap_or_default();
+                if name.is_empty() {
+                    name = "Penyimpanan".into();
+                }
+                let is_dir = ct == Some(WPD_CONTENT_TYPE_FOLDER) || ct == Some(WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT);
+                let size = vals.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE).unwrap_or(0);
+                let modified_at = gdate(&vals, &WPD_OBJECT_DATE_MODIFIED).unwrap_or(0);
+                out.push(Entry { name, path: oid, is_dir, size, modified_at });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Root Explorer MTP = storage (mis. "Internal shared storage", "SD card") di bawah objek fungsional perangkat.
+    unsafe fn roots_dev(dev: &IPortableDevice) -> Result<Vec<Root>, String> {
+        let top = children(dev, "DEVICE")?;
+        let mut out = Vec::new();
+        for fo in &top {
+            for st in children(dev, &fo.path).unwrap_or_default() {
+                if st.is_dir {
+                    out.push(Root { id: st.path, name: st.name, icon: None });
+                }
+            }
+        }
+        if out.is_empty() {
+            for fo in top {
+                out.push(Root { id: fo.path, name: fo.name, icon: None });
+            }
+        }
+        Ok(out)
     }
 
     unsafe fn open_stream(dev: &IPortableDevice, oid: &str, key: &PROPERTYKEY) -> Result<IStream, String> {
@@ -606,7 +836,13 @@ mod wpd {
     pub fn list(_busy: bool) -> Result<Vec<DeviceInfo>, String> {
         Ok(Vec::new())
     }
-    pub fn scan(_: String, _: u64, _: OnBatch) -> Result<usize, String> {
+    pub fn scan(_: String, _: u64, _: Arc<ScanControl>, _: OnBatch) -> Result<usize, String> {
+        Err("MTP hanya didukung di Windows".into())
+    }
+    pub fn roots(_: String) -> Result<Vec<Root>, String> {
+        Err("MTP hanya didukung di Windows".into())
+    }
+    pub fn list_dir(_: String, _: String) -> Result<Vec<Entry>, String> {
         Err("MTP hanya didukung di Windows".into())
     }
     pub fn thumb(_: String, _: String, _: PathBuf) -> bool {

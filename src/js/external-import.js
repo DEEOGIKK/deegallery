@@ -1,5 +1,6 @@
 // Tab External Import: deteksi perangkat (USB / MTP), grid media dengan seleksi, panel backup (pause/resume/batal).
 import { VirtualGrid } from './virtual-grid.js';
+import { createExplorer } from './device-explorer.js';
 import { TimelineScrubber } from './timeline-scrubber.js';
 import { parseQuery } from './filters.js';
 import { getBackupPrefs, setLastBackupDir } from './settings-modal.js';
@@ -13,10 +14,12 @@ const $ = (s) => document.querySelector(s);
 const X = {
   dev: null, devices: [], items: [], byId: new Map(), sel: new Set(), kind: '', scanId: 0, scanning: false,
   selMode: false, job: null, view: [], tried: new Set(), loaded: new Set(), q: [], busy: 0, ready: false, setStatus: () => {}, rb: 0,
-  cache: new Map(), deferred: null, userPaused: new Set(), seenGone: false, resuming: false, polling: false, idx: new Map(), dayIdx: new Map(), monthIdx: new Map(), bk: { s: new Set(), k: new Set() }, bkT: 0, bkAt: 0, dragged: false, fq: '', fp: { smin: null, smax: null, dfrom: '', dto: '' }, opening: new Set(), ft: 0,
+  cache: new Map(), deferred: null, userPaused: new Set(), seenGone: false, resuming: false, polling: false, idx: new Map(), dayIdx: new Map(), monthIdx: new Map(), bk: { s: new Set(), k: new Set() }, bkT: 0, bkAt: 0, dragged: false, paused: false, sub: 'media', fq: '', fp: { smin: null, smax: null, dfrom: '', dto: '' }, opening: new Set(), ft: 0,
 };
 let grid = null;
 let scrub = null;
+let explorer = null;
+const BADGE = { ios: 'Apple iOS / File Sharing', mtp: 'MTP Device', usb: 'USB Drive' };
 
 const MONTHS = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
 const DAYS = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
@@ -375,10 +378,47 @@ function selBytes() {
 
 function updateInfo() {
   $('#ext-info').textContent = X.scanning
-    ? `Memindai… ${X.items.length.toLocaleString('id-ID')} file`
+    ? `${X.paused ? 'Pemindaian dijeda' : 'Memindai…'} ${X.items.length.toLocaleString('id-ID')} file`
     : `${X.view.length.toLocaleString('id-ID')}${X.view.length !== X.items.length ? ' dari ' + X.items.length.toLocaleString('id-ID') : ''} item · ${X.sel.size.toLocaleString('id-ID')} dipilih${X.sel.size ? ' · ± ' + fmtSize(selBytes()) : ''}`;
   const busy = !!X.job && (X.job.status === 'running' || X.job.status === 'paused');
   $('#ext-go').disabled = !X.sel.size || busy;
+  renderHead();
+}
+
+// Header kontekstual perangkat aktif + indikator scan (tetap ter-update saat sub-tab Explorer terbuka).
+function renderHead() {
+  const h = $('#ext-devhead');
+  if (!h) return;
+  h.hidden = !X.dev;
+  if (!X.dev) return;
+  $('#ext-dh-name').textContent = X.dev.name;
+  $('#ext-dh-badge').textContent = BADGE[X.dev.kind] || X.dev.kind;
+  $('#ext-dh-scan').textContent = X.scanning
+    ? (X.paused ? 'Pemindaian dijeda' : `Memindai media: ${X.items.length.toLocaleString('id-ID')} item…`)
+    : X.deferred ? 'Pemindaian ditunda (backup berjalan)' : X.items.length ? `${X.items.length.toLocaleString('id-ID')} media ditemukan` : '';
+  const pb = $('#ext-pause');
+  pb.hidden = !X.scanning;
+  pb.textContent = X.paused ? 'Lanjutkan Scan' : 'Pause Scan';
+}
+
+// Ganti sub-tab TIDAK menghentikan / menjeda scan; worker backend jalan terus.
+function setSub(v) {
+  X.sub = v;
+  $('#ext-media').hidden = v !== 'media';
+  $('#ext-explorer').hidden = v !== 'explorer';
+  for (const b of $('#ext-sub').children) b.classList.toggle('on', b.dataset.v === v);
+  if (v === 'explorer') explorer.show();
+  else grid.layout();
+}
+
+async function togglePause() {
+  if (!X.dev || !X.scanning) return;
+  const cmd = X.paused ? 'resume_external_scan' : 'pause_external_scan';
+  try {
+    await invoke(cmd, { deviceId: X.dev.id });
+  } catch (e) {
+    X.setStatus('Gagal mengubah status scan: ' + e);
+  }
 }
 
 function renderEmpty() {
@@ -439,7 +479,7 @@ function renderDevices() {
   for (const d of X.devices) {
     const b = document.createElement('button');
     b.className = 'xdev' + (X.dev && X.dev.id === d.id ? ' on' : '');
-    b.innerHTML = (d.kind === 'mtp' ? ICON.mtp : ICON.usb) + '<span></span><small></small>';
+    b.innerHTML = (d.kind === 'usb' ? ICON.usb : ICON.mtp) + '<span></span><small></small>';
     b.children[1].textContent = d.name;
     b.children[2].textContent = d.detail || '';
     b.onclick = () => selectDevice(d);
@@ -462,7 +502,7 @@ async function refreshDevices() {
   // Saat transfer berjalan, tampilan perangkat TIDAK direset walau daftar sesaat tidak lengkap.
   if (ok && !jobRunning()) {
     for (const id of [...X.cache.keys()]) if (!X.devices.some((d) => d.id === id)) X.cache.delete(id);
-    if (X.dev && !X.devices.some((d) => d.id === X.dev.id)) { X.dev = null; X.scanning = false; X.deferred = null; clearItems(); }
+    if (X.dev && !X.devices.some((d) => d.id === X.dev.id)) { X.dev = null; X.scanning = false; X.paused = false; X.deferred = null; clearItems(); explorer.setDevice(null); setSub('media'); }
   }
   renderDevices();
   if (!X.dev && X.devices.length === 1) selectDevice(X.devices[0]);
@@ -472,10 +512,15 @@ async function refreshDevices() {
 
 function selectDevice(d) {
   if (X.dev && X.dev.id === d.id) return;
+  // hanya di sini (ganti perangkat) scan lama dibatalkan; pindah sub-tab tidak pernah membatalkan
+  if (X.dev && X.scanning) invoke('cancel_external_scan', { deviceId: X.dev.id }).catch(() => {});
   stash();
   X.dev = d;
   X.deferred = null;
   X.scanning = false;
+  X.paused = false;
+  explorer.setDevice(d);
+  setSub('media');
   X.bk = { s: new Set(), k: new Set() };
   clearItems();
   refreshBackedUp();
@@ -505,6 +550,7 @@ function startScan(d) {
   X.deferred = null;
   X.scanId = Math.max(Date.now(), X.scanId + 1);
   X.scanning = true;
+  X.paused = false;
   renderDevices();
   updateInfo();
   renderEmpty();
@@ -722,6 +768,12 @@ export function init({ setStatus, state = {} }) {
       <button id="ext-refresh" class="ghost">Refresh Perangkat</button>
       <button id="ext-rescan" class="ghost" title="Pindai ulang isi perangkat yang dipilih">Scan Ulang</button>
     </div>
+    <div id="ext-devhead" class="xbar" hidden>
+      <b id="ext-dh-name"></b><span id="ext-dh-badge" class="xbadge"></span><span id="ext-dh-scan" class="xmuted"></span>
+      <span class="xgrow"></span>
+      <div id="ext-sub" class="seg" role="group"><button data-v="media" class="on">Media Scan</button><button data-v="explorer">Explorer</button></div>
+    </div>
+    <div id="ext-media" class="xpane">
     <div class="xbar">
       <label id="ext-search" class="xsearch">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
@@ -761,11 +813,14 @@ export function init({ setStatus, state = {} }) {
       <button id="ext-all">Pilih Semua</button>
       <button id="ext-new" title="Pilih hanya file yang belum ada di backup (sesuai filter yang aktif)">Pilih yang Belum Backup</button>
       <button id="ext-none" class="ghost">Batal Pilih</button>
+      <button id="ext-pause" class="ghost" hidden>Pause Scan</button>
       <span id="ext-info" class="xmuted"></span>
       <span class="xgrow"></span>
       <button id="ext-go" class="primary" disabled>Import &amp; Backup ke Folder…</button>
     </div>
     <div class="xwrap"><div id="ext-grid" class="view"></div><div id="ext-empty" class="xempty"></div><aside id="ext-scrubber"></aside></div>
+    </div>
+    <div id="ext-explorer" class="xpane" hidden></div>
 `;
   scrub = new TimelineScrubber($('#ext-scrubber'), (idx) => grid.scrollToIndex(idx));
 
@@ -783,6 +838,9 @@ export function init({ setStatus, state = {} }) {
     onVisible,
   });
 
+  explorer = createExplorer($('#ext-explorer'), { setStatus });
+  $('#ext-sub').onclick = (e) => { const b = e.target.closest('button'); if (b && X.dev) setSub(b.dataset.v); };
+  $('#ext-pause').onclick = togglePause;
   initDragSelect();
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#dest-modal').hidden) $('#dest-cancel').click(); });
   $('#ext-refresh').onclick = refreshDevices;
@@ -854,10 +912,17 @@ export function init({ setStatus, state = {} }) {
     updateInfo();
     scheduleRebuild();
   });
+  listen('external://scan-paused', (e) => {
+    const p = e.payload;
+    if (!X.dev || p.device_id !== X.dev.id) return;
+    X.paused = !!p.paused;
+    updateInfo();
+  });
   listen('external://scan-done', (e) => {
     const p = e.payload;
     if (!X.dev || p.scan_id !== X.scanId) return;
     X.scanning = false;
+    X.paused = false;
     if (p.error) X.setStatus('Pemindaian gagal: ' + p.error);
     clearTimeout(X.rb);
     X.rb = 0;
@@ -886,7 +951,8 @@ export function init({ setStatus, state = {} }) {
 }
 
 export function onShow() {
-  grid.layout();
+  if (X.sub === 'explorer') explorer.layout();
+  else grid.layout();
   refreshJob();
   refreshDevices();
 }
